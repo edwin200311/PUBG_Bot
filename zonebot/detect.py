@@ -42,6 +42,7 @@ class Detection:
     blue: Circle | None = None
     transform: np.ndarray | None = None   # 스크린샷 px → 지도 px (2x3)
     notes: list = field(default_factory=list)
+    ref_warp: np.ndarray | None = None    # 스크린샷 위치에 맞춘 공식 지도 (keep_ref=True 일 때)
 
 
 # ---------------------------------------------------------------- 맵 맞추기
@@ -50,8 +51,13 @@ _ref_feats: dict = {}
 
 FEATURE_DIR = maps.ASSET_DIR.parent / "features"
 WORK_MAX = int(os.environ.get("ZB_WORK_MAX", 1920))   # 원 인식용 작업 해상도 (긴 변)
+# 지도를 이만큼 확실히 맞추면 나머지 맵은 비교하지 않음 (속도)
+EARLY_INLIERS = int(os.environ.get("ZB_EARLY_INLIERS", 40))
+_matchers: dict = {}
+_last_map: list = []
+
 FEAT_MAX = int(os.environ.get("ZB_FEAT_MAX", 1000))   # 지도 대조용 특징점 해상도 (긴 변)
-TILES = int(os.environ.get("ZB_SIFT_TILES", 2))       # 특징점 추출을 TILES x TILES 조각으로 (메모리 절약)
+TILES = int(os.environ.get("ZB_SIFT_TILES", 3))       # 특징점 추출을 TILES x TILES 조각으로 (메모리 절약)
 
 
 def compute_ref_features(key: str, nfeatures: int = 6000):
@@ -105,6 +111,17 @@ def _sift_tiled(g: np.ndarray, grid: int = TILES, overlap: int = 40):
     return pts_list, des_list
 
 
+def _plausible(M: np.ndarray, dst_inliers: np.ndarray) -> bool:
+    """잘못 맞춘 변환 거르기: 배율이 말이 안 되거나, 맞춘 점들이 한 곳에 몰려 있으면 실패로 본다."""
+    scale = float(np.sqrt(abs(np.linalg.det(M[:, :2]))))   # 화면 px → 지도 px
+    if not (0.02 <= scale <= 2.0):
+        return False
+    if len(dst_inliers) < 8:
+        return False
+    spread = float(np.sqrt(dst_inliers.var(axis=0).sum()))  # 지도 위에서 점들이 퍼진 정도 (px)
+    return spread >= 8.0
+
+
 def locate_map(shot: np.ndarray, candidates: list[str] | None = None):
     """→ (map_key, 2x3 변환(원본 스크린샷 px → 지도 px), inlier 수)"""
     # 게임 지도는 화면 가운데 정사각형 영역에 그려짐 → 양옆(범례, HUD)을 잘라
@@ -121,11 +138,13 @@ def locate_map(shot: np.ndarray, candidates: list[str] | None = None):
         return None, None, 0
     des = np.vstack(des_list)
     spts = np.vstack(pts_list) / s + np.float32([x0, 0])
-    matcher = cv2.BFMatcher(cv2.NORM_L2)
+    des = des.astype(np.float32)
     best = (None, None, 0)
-    for key in candidates or list(maps.MAPS):
-        rpts, rdes = _ref_features(key)
-        knn = matcher.knnMatch(des, rdes, k=2)
+    order = list(candidates or maps.MAPS)
+    order.sort(key=lambda k: 0 if _last_map and k == _last_map[0] else 1)   # 직전에 맞춘 맵부터
+    for key in order:
+        rpts, _ = _ref_features(key)
+        knn = _matcher(key).knnMatch(des, k=2)
         good = [m for m, n in (p for p in knn if len(p) == 2) if m.distance < 0.8 * n.distance]
         if len(good) < 8:
             continue
@@ -134,9 +153,28 @@ def locate_map(shot: np.ndarray, candidates: list[str] | None = None):
         M, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
                                              ransacReprojThreshold=4.0, maxIters=5000, confidence=0.995)
         n = int(inl.sum()) if inl is not None else 0
-        if M is not None and n > best[2]:
+        if M is None or not _plausible(M, dst[inl.ravel() == 1] if inl is not None else dst):
+            continue
+        if n > best[2]:
             best = (key, M, n)
+        if n >= EARLY_INLIERS:          # 충분히 확실 → 다른 맵은 볼 필요 없음
+            break
+    if best[0]:
+        _last_map[:] = [best[0]]
     return best
+
+
+def _matcher(key: str):
+    """맵별 FLANN 검색기. BF 전수 비교보다 몇 배 빠름.
+    메모리를 아끼려고 가장 최근 맵 1개만 기억한다 (4개 다 들고 있으면 +50MB)."""
+    if key not in _matchers:
+        _matchers.clear()
+        _, rdes = _ref_features(key)
+        fm = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=64))
+        fm.add([rdes.astype(np.float32)])
+        fm.train()
+        _matchers[key] = fm
+    return _matchers[key]
 
 
 # ---------------------------------------------------------------- 원 찾기
@@ -153,8 +191,8 @@ def ransac_circle(pts: np.ndarray, rmin: float, rmax: float, tol: float,
     if len(pts) < 30:
         return None
     rng = np.random.default_rng(seed)
-    if len(pts) > 5000:
-        pts_eval = pts[rng.choice(len(pts), 5000, replace=False)]
+    if len(pts) > 1500:   # 후보 원 채점은 일부 점으로 (최종 다듬기는 전체 점으로)
+        pts_eval = pts[rng.choice(len(pts), 1500, replace=False)]
     else:
         pts_eval = pts
     idx = rng.integers(0, len(pts_eval), size=(iters, 3))
@@ -218,7 +256,7 @@ def _overlay_mask(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None) -> n
         w, h, area = st[i, 2], st[i, 3], st[i, 4]
         if max(w, h) >= 25 and area < 0.5 * w * h + 50:   # 길쭉하거나 굽은 선
             keep[i] = True
-    return (keep[lab] * 255).astype(np.uint8)
+    return (keep.astype(np.uint8) * 255)[lab]          # uint8 그대로 (int64 임시 배열 방지)
 
 
 def find_circle(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None = None,
@@ -237,6 +275,8 @@ def find_circle(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None = None,
     c, n, cov = res
     # 원 둘레 중 화면에 보이는 부분 대비 inlier 비율로 신뢰도 판정
     if n < 60 or cov < 0.08:
+        return None
+    if c[2] < min(h, w) * 0.04:      # 다듬은 뒤 너무 작아진 원 = 아이콘 테두리 등
         return None
     return c, n, cov
 
@@ -260,7 +300,7 @@ def shrink(shot: np.ndarray, max_side: int = WORK_MAX) -> tuple[np.ndarray, floa
     return shot, s
 
 
-def detect(shot: np.ndarray, map_key: str | None = None) -> Detection:
+def detect(shot: np.ndarray, map_key: str | None = None, keep_ref: bool = False) -> Detection:
     """shot 은 shrink() 를 거친 이미지라고 가정 (거치지 않아도 동작은 함)."""
     key, M, n = locate_map(shot, [map_key] if map_key else None)
     det = Detection(key, n)
@@ -280,7 +320,14 @@ def detect(shot: np.ndarray, map_key: str | None = None) -> Detection:
     else:
         det.notes.append("흰 원(다음 자기장)을 찾지 못했습니다.")
     bres = find_circle(shot, "blue", ref_warp, exclude=det.white.px if det.white else None)
+    if keep_ref:
+        det.ref_warp = ref_warp
     del ref_warp
+    if bres and det.white is not None:
+        # 파란 자기장(현재)은 흰 원(다음)보다 작을 수 없다
+        cx, cy, r = bres[0]
+        if r < det.white.px[2] * 0.98:
+            bres = None
     if bres:
         det.blue = _to_world(key, M, bres[0])
         det.blue.inliers, det.blue.coverage = bres[1], bres[2]

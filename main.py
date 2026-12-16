@@ -1,12 +1,24 @@
 """호스팅용 시작 파일: python main.py  → 디스코드 봇 실행."""
 import logging
 import os
+import sys
+
+# 메모리 조각화 줄이기 (256MB 호스팅용): 큰 배열은 쓰고 나면 바로 OS 에 돌려주도록 설정하고 한 번 다시 시작
+_MALLOC = {"MALLOC_ARENA_MAX": "1", "MALLOC_TRIM_THRESHOLD_": "131072", "MALLOC_MMAP_THRESHOLD_": "131072"}
+if any(os.environ.get(k) != v for k, v in _MALLOC.items()) and sys.platform.startswith("linux"):
+    os.environ.update(_MALLOC)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 from dotenv import load_dotenv
 
 load_dotenv()
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+# GitHub 에 올린 최신 코드로 자동 업데이트 (ZB_UPDATE_REPO 를 넣었을 때만). data/ 와 .env 는 안 건드림
+from zonebot.updater import update_and_restart  # noqa: E402
+
+update_and_restart()
 
 from zonebot.bot import run  # noqa: E402
 

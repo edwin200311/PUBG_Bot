@@ -5,6 +5,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .maps import TELEMETRY_TO_KEY
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS matches (
     id TEXT PRIMARY KEY,
@@ -32,6 +34,11 @@ CREATE TABLE IF NOT EXISTS samples (
     alive_teams INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_samples_map_phase ON samples(map_key, phase);
+CREATE TABLE IF NOT EXISTS skipped_matches (   -- 랭크 맵 아님 / 경쟁전 아님 등 → 다시 받지 않음
+    id TEXT PRIMARY KEY,
+    reason TEXT,
+    at REAL
+);
 CREATE TABLE IF NOT EXISTS spot_names (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     map_key TEXT NOT NULL,
@@ -54,12 +61,21 @@ class Store:
     def has_match(self, match_id: str) -> bool:
         return self.conn.execute("SELECT 1 FROM matches WHERE id=?", (match_id,)).fetchone() is not None
 
+    def is_skipped(self, match_id: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM skipped_matches WHERE id=?", (match_id,)).fetchone() is not None
+
+    def mark_skipped(self, match_id: str, reason: str):
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO skipped_matches VALUES (?,?,?)",
+                              (match_id, reason, time.time()))
+
     def add_match(self, summary: dict, source: str, samples: list, label: str | None = None):
         with self.conn:
             self.conn.execute("DELETE FROM matches WHERE id=?", (summary["id"],))
             self.conn.execute(
                 "INSERT INTO matches VALUES (?,?,?,?,?,?,?,?,?)",
-                (summary["id"], source, label, samples[0].map_key if samples else None,
+                (summary["id"], source, label,
+                 samples[0].map_key if samples else TELEMETRY_TO_KEY.get(summary.get("map_name") or ""),
                  summary.get("game_mode"), summary.get("match_type"), summary.get("created_at"),
                  len(samples), time.time()))
             self.conn.executemany(
@@ -93,5 +109,11 @@ class Store:
 
     def stats(self) -> list[sqlite3.Row]:
         return self.conn.execute(
-            "SELECT map_key, source, COUNT(*) matches, SUM(n_samples) samples "
-            "FROM matches GROUP BY map_key, source ORDER BY map_key").fetchall()
+            "SELECT COALESCE(map_key, '?') map_key, source, COUNT(*) matches, "
+            "COALESCE(SUM(n_samples), 0) samples, SUM(n_samples = 0) empty "
+            "FROM matches GROUP BY 1, source ORDER BY 1").fetchall()
+
+    def delete_empty_matches(self) -> int:
+        """샘플이 0개인 경기 기록 삭제 → 다음 수집 때 다시 받음."""
+        with self.conn:
+            return self.conn.execute("DELETE FROM matches WHERE n_samples = 0").rowcount

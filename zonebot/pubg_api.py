@@ -107,7 +107,8 @@ class PubgApi:
         if cp.exists():
             return json.loads(cp.read_text())
         d = self._get(f"/shards/{shard}/matches/{match_id}", limited=False)
-        cp.write_text(json.dumps(d))
+        if os.environ.get("ZB_KEEP_TELEMETRY", "0") == "1":
+            cp.write_text(json.dumps(d))
         return d
 
     def telemetry(self, url: str, match_id: str) -> list[dict]:
@@ -118,8 +119,10 @@ class PubgApi:
         r = requests.get(url, headers={"Accept-Encoding": "gzip"}, timeout=120)
         r.raise_for_status()
         data = r.json()
-        with gzip.open(cp, "wt", encoding="utf-8") as f:
-            json.dump(data, f)
+        # 원본 텔레메트리는 한 판에 수 MB → 기본은 저장하지 않음 (필요한 위치 정보만 DB에 저장됨)
+        if os.environ.get("ZB_KEEP_TELEMETRY", "0") == "1":
+            with gzip.open(cp, "wt", encoding="utf-8") as f:
+                json.dump(data, f)
         return data
 
 

@@ -5,7 +5,9 @@ from zonebot import maps
 
 
 def make_shot(key="erangel", white=(400000, 450000, 90000), blue=(380000, 420000, 200000),
-              zoom=2.0, center=(420000, 440000), size=(1920, 1080), seed=0, grid=True):
+              zoom=2.0, center=(420000, 440000), size=(1920, 1080), seed=0, grid=True, icons=(), banner=None):
+    """icons: [(kind('player'|'ping'|'dot'), BGR색, wx, wy)] — dot = 전체 지도에서 보이는 꽉 찬 원
+    banner: 화면 가운데 노란 안내 글자 (예: 'WARNING! RED ZONE ACTIVATED!')"""
     ref = maps.load_image(key)
     S = ref.shape[1]
     k = S / maps.MAPS[key].size_cm
@@ -33,7 +35,28 @@ def make_shot(key="erangel", white=(400000, 450000, 90000), blue=(380000, 420000
         p = to_scr(blue[0], blue[1]); cv2.circle(pad, (int(p[0]), int(p[1])), int(blue[2] * k * f), (255, 110, 40), 3, cv2.LINE_AA)
     if white:
         p = to_scr(white[0], white[1]); cv2.circle(pad, (int(p[0]), int(p[1])), int(white[2] * k * f), (255, 255, 255), 2, cv2.LINE_AA)
+    u = size[1] / 1080
+    for kind, col, wx, wy in icons:
+        x, y = to_scr(wx, wy)
+        x, y = int(x), int(y)
+        r = int(13 * u)
+        if kind == "dot":
+            cv2.circle(pad, (x, y), int(r * 0.95), col, -1, cv2.LINE_AA)
+            continue
+        # 실제 게임처럼: 팀 색 테두리 링 + 안쪽 어두운 바탕에 흰 숫자, 핑은 아래 뾰족한 꼬리(= 실제 위치)
+        cy = int(y - 2.2 * r) if kind == "ping" else y
+        if kind == "ping":
+            tri = np.array([[x - int(0.7 * r), cy + int(0.6 * r)], [x + int(0.7 * r), cy + int(0.6 * r)], [x, y]], np.int32)
+            cv2.fillConvexPoly(pad, tri, col, cv2.LINE_AA)
+        cv2.circle(pad, (x, cy), r, col, -1, cv2.LINE_AA)
+        cv2.circle(pad, (x, cy), int(r * 0.68), (40, 40, 40), -1, cv2.LINE_AA)
+        cv2.putText(pad, "4", (x - int(5 * u), cy + int(5 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.45 * u,
+                    (255, 255, 255), max(1, int(2 * u)), cv2.LINE_AA)
     cv2.putText(pad, "Pochinki", (300, 300), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+    if banner:
+        org = (int(mw * 0.12), int(mh * 0.62))
+        cv2.putText(pad, banner, org, cv2.FONT_HERSHEY_DUPLEX, 1.6 * u, (20, 20, 20), int(9 * u), cv2.LINE_AA)
+        cv2.putText(pad, banner, org, cv2.FONT_HERSHEY_DUPLEX, 1.6 * u, (60, 225, 245), int(4 * u), cv2.LINE_AA)
     canvas[oy:oy + mh, ox:ox + mw] = pad
     cv2.rectangle(canvas, (20, 900), (300, 1060), (230, 230, 230), -1)   # HUD 흉내
     rng = np.random.default_rng(seed)
