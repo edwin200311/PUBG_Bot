@@ -1,0 +1,41 @@
+"""테스트용 가짜 스크린샷 생성."""
+import cv2
+import numpy as np
+from zonebot import maps
+
+
+def make_shot(key="erangel", white=(400000, 450000, 90000), blue=(380000, 420000, 200000),
+              zoom=2.0, center=(420000, 440000), size=(1920, 1080), seed=0, grid=True):
+    ref = maps.load_image(key)
+    S = ref.shape[1]
+    k = S / maps.MAPS[key].size_cm
+    big = cv2.resize(ref, None, fx=zoom * 1.6, fy=zoom * 1.6, interpolation=cv2.INTER_CUBIC)
+    f = zoom * 1.6                         # 지도 px → 화면 px 배율
+    # 지도 영역 (화면 가운데 1000x1000 정사각형)
+    mh = mw = min(size) - 80
+    ox, oy = (size[0] - mw) // 2, 40
+    cx, cy = center[0] * k * f, center[1] * k * f
+    x0, y0 = int(cx - mw / 2), int(cy - mh / 2)
+    canvas = np.full((size[1], size[0], 3), 25, np.uint8)
+    pad = np.zeros((mh, mw, 3), np.uint8)
+    sx0, sy0 = max(x0, 0), max(y0, 0)
+    sx1, sy1 = min(x0 + mw, big.shape[1]), min(y0 + mh, big.shape[0])
+    pad[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = big[sy0:sy1, sx0:sx1]
+    def to_scr(wx, wy):
+        return (wx * k * f - x0, wy * k * f - y0)
+    if grid:
+        step = 100000 * k * f
+        for gx in np.arange(-(x0 % step), mw, step):
+            cv2.line(pad, (int(gx), 0), (int(gx), mh), (150, 150, 150), 1)
+        for gy in np.arange(-(y0 % step), mh, step):
+            cv2.line(pad, (0, int(gy)), (mw, int(gy)), (150, 150, 150), 1)
+    if blue:
+        p = to_scr(blue[0], blue[1]); cv2.circle(pad, (int(p[0]), int(p[1])), int(blue[2] * k * f), (255, 110, 40), 3, cv2.LINE_AA)
+    if white:
+        p = to_scr(white[0], white[1]); cv2.circle(pad, (int(p[0]), int(p[1])), int(white[2] * k * f), (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(pad, "Pochinki", (300, 300), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+    canvas[oy:oy + mh, ox:ox + mw] = pad
+    cv2.rectangle(canvas, (20, 900), (300, 1060), (230, 230, 230), -1)   # HUD 흉내
+    rng = np.random.default_rng(seed)
+    canvas = np.clip(canvas.astype(int) + rng.normal(0, 3, canvas.shape), 0, 255).astype(np.uint8)
+    return cv2.imdecode(cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 88])[1], 1)

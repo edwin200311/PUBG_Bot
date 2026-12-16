@@ -1,0 +1,287 @@
+"""스크린샷 → (맵, 흰 원, 파란 원) 인식.
+
+1) 맵 위치 맞추기: SIFT 특징점으로 스크린샷과 공식 지도(819px)를 대조해
+   닮음변환(이동+회전+확대)을 구한다. 확대/이동된 지도 화면도 처리된다.
+2) 원 찾기: 색 마스크(흰색/파란색) - 공식 지도에 원래 있는 밝은 픽셀 제거
+   → RANSAC 원 맞추기 (화면 밖으로 잘린 원호도 가능)
+3) 화면 좌표 → 지도 픽셀 → 게임 좌표(cm)
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from . import maps
+
+# 색 범위 (OpenCV HSV: H 0~180). 실제 스크린샷으로 보정 필요 → .env 로 덮어쓰기 가능
+WHITE_V_MIN = int(os.environ.get("ZB_WHITE_V_MIN", 215))
+WHITE_S_MAX = int(os.environ.get("ZB_WHITE_S_MAX", 45))
+BLUE_H = tuple(int(v) for v in os.environ.get("ZB_BLUE_H", "95,130").split(","))
+BLUE_S_MIN = int(os.environ.get("ZB_BLUE_S_MIN", 110))
+BLUE_V_MIN = int(os.environ.get("ZB_BLUE_V_MIN", 110))
+
+
+@dataclass
+class Circle:
+    x: float        # 게임 좌표 (cm)
+    y: float
+    r: float
+    px: tuple = ()  # 스크린샷 픽셀 (cx, cy, r)
+    inliers: int = 0
+    coverage: float = 0.0   # 보이는 원호 비율 (0~1)
+
+
+@dataclass
+class Detection:
+    map_key: str | None
+    match_inliers: int = 0
+    white: Circle | None = None
+    blue: Circle | None = None
+    transform: np.ndarray | None = None   # 스크린샷 px → 지도 px (2x3)
+    notes: list = field(default_factory=list)
+
+
+# ---------------------------------------------------------------- 맵 맞추기
+_ref_feats: dict = {}
+
+
+FEATURE_DIR = maps.ASSET_DIR.parent / "features"
+WORK_MAX = int(os.environ.get("ZB_WORK_MAX", 1920))   # 원 인식용 작업 해상도 (긴 변)
+FEAT_MAX = int(os.environ.get("ZB_FEAT_MAX", 1000))   # 지도 대조용 특징점 해상도 (긴 변)
+TILES = int(os.environ.get("ZB_SIFT_TILES", 2))       # 특징점 추출을 TILES x TILES 조각으로 (메모리 절약)
+
+
+def compute_ref_features(key: str, nfeatures: int = 6000):
+    """공식 지도 특징점 계산 (메모리를 많이 씀 → scripts/build_features.py 로 미리 만들어 둠)."""
+    img = maps.load_image(key)
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    g = cv2.resize(g, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)  # 819 → 1638
+    kp, des = cv2.SIFT_create(nfeatures=nfeatures).detectAndCompute(g, None)
+    pts = np.float32([k.pt for k in kp]) / 2.0  # 819px 기준 좌표
+    return pts, np.clip(des, 0, 255).astype(np.uint8)
+
+
+def _ref_features(key: str):
+    if key not in _ref_feats:
+        f = FEATURE_DIR / f"{key}.npz"
+        if f.exists():
+            d = np.load(f)
+            pts, des = d["pts"], d["des"]
+        else:
+            pts, des = compute_ref_features(key)
+        _ref_feats[key] = (pts.astype(np.float32), des.astype(np.float32))
+    return _ref_feats[key]
+
+
+def _prep_shot(img: np.ndarray, max_side: int = FEAT_MAX):
+    h, w = img.shape[:2]
+    s = min(1.0, max_side / max(h, w))
+    if s < 1.0:
+        img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    return img, s
+
+
+def _sift_tiled(g: np.ndarray, grid: int = TILES, overlap: int = 40):
+    """SIFT 를 조각별로 돌려 최대 메모리를 줄인다 (SIFT 는 내부에서 이미지를 2배로 키움)."""
+    h, w = g.shape
+    sift = cv2.SIFT_create(nfeatures=max(500, 4000 // (grid * grid)))
+    pts_list, des_list = [], []
+    for i in range(grid):
+        for j in range(grid):
+            y0, y1 = i * h // grid, (i + 1) * h // grid
+            x0, x1 = j * w // grid, (j + 1) * w // grid
+            ya, xa = max(0, y0 - overlap), max(0, x0 - overlap)
+            tile = np.ascontiguousarray(g[ya:min(h, y1 + overlap), xa:min(w, x1 + overlap)])
+            kp, des = sift.detectAndCompute(tile, None)
+            if des is None:
+                continue
+            p = np.float32([k.pt for k in kp]) + np.float32([xa, ya])
+            # 겹친 부분 중복 제거: 자기 조각 안의 점만 사용
+            m = (p[:, 0] >= x0) & (p[:, 0] < x1) & (p[:, 1] >= y0) & (p[:, 1] < y1)
+            pts_list.append(p[m]); des_list.append(des[m])
+    return pts_list, des_list
+
+
+def locate_map(shot: np.ndarray, candidates: list[str] | None = None):
+    """→ (map_key, 2x3 변환(원본 스크린샷 px → 지도 px), inlier 수)"""
+    # 게임 지도는 화면 가운데 정사각형 영역에 그려짐 → 양옆(범례, HUD)을 잘라
+    # 같은 해상도 예산을 지도에 더 쓴다
+    h, w = shot.shape[:2]
+    cw = min(w, int(h * 1.3))
+    x0 = (w - cw) // 2
+    small, s = _prep_shot(shot[:, x0:x0 + cw])
+    g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    del small
+    pts_list, des_list = _sift_tiled(g)
+    del g
+    if not des_list or sum(len(d) for d in des_list) < 10:
+        return None, None, 0
+    des = np.vstack(des_list)
+    spts = np.vstack(pts_list) / s + np.float32([x0, 0])
+    matcher = cv2.BFMatcher(cv2.NORM_L2)
+    best = (None, None, 0)
+    for key in candidates or list(maps.MAPS):
+        rpts, rdes = _ref_features(key)
+        knn = matcher.knnMatch(des, rdes, k=2)
+        good = [m for m, n in (p for p in knn if len(p) == 2) if m.distance < 0.8 * n.distance]
+        if len(good) < 8:
+            continue
+        src = spts[[m.queryIdx for m in good]]
+        dst = rpts[[m.trainIdx for m in good]]
+        M, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
+                                             ransacReprojThreshold=4.0, maxIters=5000, confidence=0.995)
+        n = int(inl.sum()) if inl is not None else 0
+        if M is not None and n > best[2]:
+            best = (key, M, n)
+    return best
+
+
+# ---------------------------------------------------------------- 원 찾기
+def _fit_circle_ls(pts: np.ndarray):
+    x, y = pts[:, 0], pts[:, 1]
+    A = np.c_[2 * x, 2 * y, np.ones(len(x))]
+    b = x * x + y * y
+    (cx, cy, c), *_ = np.linalg.lstsq(A, b, rcond=None)
+    return cx, cy, float(np.sqrt(max(c + cx * cx + cy * cy, 0)))
+
+
+def ransac_circle(pts: np.ndarray, rmin: float, rmax: float, tol: float,
+                  iters: int = 4000, seed: int = 0):
+    if len(pts) < 30:
+        return None
+    rng = np.random.default_rng(seed)
+    if len(pts) > 5000:
+        pts_eval = pts[rng.choice(len(pts), 5000, replace=False)]
+    else:
+        pts_eval = pts
+    idx = rng.integers(0, len(pts_eval), size=(iters, 3))
+    p1, p2, p3 = pts_eval[idx[:, 0]], pts_eval[idx[:, 1]], pts_eval[idx[:, 2]]
+    ax, ay = p1[:, 0], p1[:, 1]
+    bx, by = p2[:, 0], p2[:, 1]
+    cx_, cy_ = p3[:, 0], p3[:, 1]
+    d = 2 * (ax * (by - cy_) + bx * (cy_ - ay) + cx_ * (ay - by))
+    ok = np.abs(d) > 1e-6
+    d = np.where(ok, d, 1)
+    ux = ((ax**2 + ay**2) * (by - cy_) + (bx**2 + by**2) * (cy_ - ay) + (cx_**2 + cy_**2) * (ay - by)) / d
+    uy = ((ax**2 + ay**2) * (cx_ - bx) + (bx**2 + by**2) * (ax - cx_) + (cx_**2 + cy_**2) * (bx - ax)) / d
+    r = np.hypot(ax - ux, ay - uy)
+    ok &= (r >= rmin) & (r <= rmax)
+    # 세 점이 너무 가까우면 불안정 → 최소 간격
+    ok &= (np.hypot(ax - bx, ay - by) > 15) & (np.hypot(bx - cx_, by - cy_) > 15) & (np.hypot(ax - cx_, ay - cy_) > 15)
+    cand = np.nonzero(ok)[0]
+    if len(cand) == 0:
+        return None
+    best_n, best = 0, None
+    for chunk in np.array_split(cand, max(1, len(cand) // 150)):
+        dist = np.abs(np.hypot(pts_eval[None, :, 0] - ux[chunk, None],
+                               pts_eval[None, :, 1] - uy[chunk, None]) - r[chunk, None])
+        cnt = (dist < tol).sum(axis=1)
+        j = int(cnt.argmax())
+        if cnt[j] > best_n:
+            best_n, best = int(cnt[j]), chunk[j]
+    if best is None:
+        return None
+    c = (ux[best], uy[best], r[best])
+    # 최소제곱으로 다듬기 (2회)
+    for t in (tol * 1.5, tol):
+        inl = pts[np.abs(np.hypot(pts[:, 0] - c[0], pts[:, 1] - c[1]) - c[2]) < t]
+        if len(inl) >= 10:
+            c = _fit_circle_ls(inl)
+    inl = pts[np.abs(np.hypot(pts[:, 0] - c[0], pts[:, 1] - c[1]) - c[2]) < tol]
+    ang = np.arctan2(inl[:, 1] - c[1], inl[:, 0] - c[0])
+    bins = np.unique(((ang + np.pi) / (2 * np.pi) * 72).astype(int).clip(0, 71))
+    return c, len(inl), len(bins) / 72.0
+
+
+def _overlay_mask(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None) -> np.ndarray:
+    hsv = cv2.cvtColor(shot, cv2.COLOR_BGR2HSV)
+    if kind == "white":
+        m = cv2.inRange(hsv, (0, 0, WHITE_V_MIN), (180, WHITE_S_MAX, 255))
+    else:
+        m = cv2.inRange(hsv, (BLUE_H[0], BLUE_S_MIN, BLUE_V_MIN), (BLUE_H[1], 255, 255))
+    if ref_warp is not None:
+        # 공식 지도에서도 원래 같은 색인 곳(도로, 글자, 바다 등)은 제외
+        rh = cv2.cvtColor(ref_warp, cv2.COLOR_BGR2HSV)
+        if kind == "white":
+            rm = cv2.inRange(rh, (0, 0, WHITE_V_MIN - 40), (180, WHITE_S_MAX + 40, 255))
+        else:
+            rm = cv2.inRange(rh, (BLUE_H[0] - 5, BLUE_S_MIN - 40, BLUE_V_MIN - 40), (BLUE_H[1] + 5, 255, 255))
+        rm = cv2.dilate(rm, np.ones((5, 5), np.uint8))
+        m = cv2.bitwise_and(m, cv2.bitwise_not(rm))
+    # 작은 덩어리(글자, 아이콘) 제거
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
+    keep = np.zeros(n, bool)
+    for i in range(1, n):
+        w, h, area = st[i, 2], st[i, 3], st[i, 4]
+        if max(w, h) >= 25 and area < 0.5 * w * h + 50:   # 길쭉하거나 굽은 선
+            keep[i] = True
+    return (keep[lab] * 255).astype(np.uint8)
+
+
+def find_circle(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None = None,
+                exclude: tuple | None = None):
+    h, w = shot.shape[:2]
+    mask = _overlay_mask(shot, kind, ref_warp)
+    if exclude is not None:  # 흰 원 위에 겹친 픽셀 제외 (파란 원 탐색 시)
+        cv2.circle(mask, (int(exclude[0]), int(exclude[1])), int(exclude[2]), 0, 6)
+    ys, xs = np.nonzero(mask)
+    pts = np.c_[xs, ys].astype(np.float32)
+    del mask
+    tol = max(2.0, min(h, w) / 400)
+    res = ransac_circle(pts, rmin=min(h, w) * 0.02, rmax=max(h, w) * 3, tol=tol)
+    if res is None:
+        return None
+    c, n, cov = res
+    # 원 둘레 중 화면에 보이는 부분 대비 inlier 비율로 신뢰도 판정
+    if n < 60 or cov < 0.08:
+        return None
+    return c, n, cov
+
+
+def _to_world(key: str, M: np.ndarray, c) -> Circle:
+    cx, cy, r = c
+    p = M @ np.array([cx, cy, 1.0])
+    scale = float(np.sqrt(abs(np.linalg.det(M[:, :2]))))
+    size = maps.load_image(key).shape[1]
+    wx, wy = maps.px_to_world(key, p[0], p[1], size)
+    wr = r * scale * maps.MAPS[key].size_cm / size
+    return Circle(wx, wy, wr, (cx, cy, r))
+
+
+def shrink(shot: np.ndarray, max_side: int = WORK_MAX) -> tuple[np.ndarray, float]:
+    """큰 스크린샷(4K 등)을 작업 해상도로 줄인다. → (이미지, 배율)"""
+    h, w = shot.shape[:2]
+    s = min(1.0, max_side / max(h, w))
+    if s < 1.0:
+        shot = cv2.resize(shot, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    return shot, s
+
+
+def detect(shot: np.ndarray, map_key: str | None = None) -> Detection:
+    """shot 은 shrink() 를 거친 이미지라고 가정 (거치지 않아도 동작은 함)."""
+    key, M, n = locate_map(shot, [map_key] if map_key else None)
+    det = Detection(key, n)
+    if key is None or n < 12:
+        det.notes.append("지도를 인식하지 못했습니다. 전체 지도(M) 화면을 찍어 주세요.")
+        return det
+    det.transform = M
+    Mi = cv2.invertAffineTransform(M)
+    ref = maps.load_image(key)
+    ref_warp = cv2.warpAffine(ref, Mi, (shot.shape[1], shot.shape[0]),
+                              flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+
+    wres = find_circle(shot, "white", ref_warp)
+    if wres:
+        det.white = _to_world(key, M, wres[0])
+        det.white.inliers, det.white.coverage = wres[1], wres[2]
+    else:
+        det.notes.append("흰 원(다음 자기장)을 찾지 못했습니다.")
+    bres = find_circle(shot, "blue", ref_warp, exclude=det.white.px if det.white else None)
+    del ref_warp
+    if bres:
+        det.blue = _to_world(key, M, bres[0])
+        det.blue.inliers, det.blue.coverage = bres[1], bres[2]
+    return det
