@@ -78,15 +78,14 @@ def recommend(store: Store, map_key: str, wx: float, wy: float, wr: float,
               me: tuple[float, float] | None = None, top: int = 3) -> Recommendation:
     phase = guess_phase(store, map_key, wr)
     rec = Recommendation(map_key, phase)
-    rows = store.samples(map_key)
+    # 가중치가 0.05 를 넘을 수 있는 표본만 DB 에서 바로 골라 온다 (전체를 읽지 않아 빠름, 결과는 같음)
+    rows = store.near_samples(map_key, wx, wy, wr)
     if not rows:
-        rec.message = "이 맵의 수집 데이터가 아직 없습니다."
+        rec.message = ("이 맵의 수집 데이터가 아직 없습니다." if not store.has_samples(map_key) else
+                       "비슷한 자기장 데이터가 부족합니다 (0개). 경기 데이터를 더 수집해 주세요.")
         return rec
-
-    a = np.array([(r["wx"], r["wy"], r["wr"], r["x"], r["y"], r["rank"] or 0,
-                   r["survived_next"] or 0, SOURCE_WEIGHT.get(r["source"], 0.5),
-                   r["spread"] or 0) for r in rows], float)
-    mids = np.array([r["match_id"] for r in rows])
+    a = np.array([r[:7] + (SOURCE_WEIGHT.get(r[7], 0.5), r[8]) for r in rows], float)
+    mids = np.array([r[9] for r in rows])
     d = np.hypot(a[:, 0] - wx, a[:, 1] - wy) / wr
     lr = np.log(a[:, 2] / wr)
     w = np.exp(-0.5 * (d / 0.3) ** 2) * np.exp(-0.5 * (lr / 0.2) ** 2) * a[:, 7]

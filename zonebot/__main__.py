@@ -41,7 +41,7 @@ def main(argv=None):
     a.add_argument("telemetry"); a.add_argument("--match"); a.add_argument("--source", default="manual")
 
     a = sub.add_parser("analyze", help="스크린샷 분석")
-    a.add_argument("image"); a.add_argument("--map"); a.add_argument("--out", default="result.png")
+    a.add_argument("image"); a.add_argument("--map"); a.add_argument("--out", default="result.jpg")
     a.add_argument("--color", help="내 팀 번호(1~4) 또는 색"); a.add_argument("--no-spots", action="store_true")
 
     a = sub.add_parser("name-spot", help="자리 이름 등록 (좌표 m)")
@@ -53,7 +53,7 @@ def main(argv=None):
 
     a = sub.add_parser("secret", help="가장 가까운 비밀의 방")
     a.add_argument("image", nargs="?"); a.add_argument("--map"); a.add_argument("--color")
-    a.add_argument("--out", default="secret.png")
+    a.add_argument("--out", default="secret.jpg")
 
     sub.add_parser("stats", help="수집 현황")
     sub.add_parser("clean-empty", help="위치 기록 0개인 경기를 지워 다음 수집 때 다시 받기")

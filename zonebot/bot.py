@@ -36,8 +36,11 @@ NO_CHOICES = [app_commands.Choice(name=f"{i}번", value=str(i)) for i in range(1
 
 
 MAX_QUEUE = int(os.environ.get("ZB_MAX_QUEUE", 3))   # 대기열 최대 길이 (분석 중 1건 + 대기)
-_slot = asyncio.Semaphore(1)                          # 메모리 보호: 분석은 한 번에 1건만
-_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone")  # 항상 같은 스레드 → 메모리 재사용
+# 동시에 분석할 건수. 1건당 최대 약 +100MB → 256MB 요금제는 1 (2로 하면 약 230~250MB 로 강제 종료 위험),
+# 512MB 이상이면 2 가능
+CONCURRENCY = max(1, int(os.environ.get("ZB_CONCURRENCY", 1)))
+_slot = asyncio.Semaphore(CONCURRENCY)
+_worker = ThreadPoolExecutor(max_workers=CONCURRENCY, thread_name_prefix="zone")
 _pending = 0
 TIMEOUT = float(os.environ.get("ZB_TIMEOUT", 120))    # 분석이 이보다 오래 걸리면 포기하고 알림 (초)
 # 호스팅은 CPU 가 적은데 OpenCV 가 코어 수만큼 스레드를 만들면 서로 다투며 오히려 느려진다
@@ -46,13 +49,46 @@ cv2.setNumThreads(int(os.environ.get("ZB_CV_THREADS", 2)))
 
 def _run(image: bytes, map_key: str | None, my_color: str | None = None, want_spots: bool = True,
          want_secret: bool = False):
+    global _avg_sec
     t = time.monotonic()
     try:
         return analyze(image, Store(DB_PATH), map_key, my_color, want_spots, want_secret)
     finally:
         gc.collect()
         _trim()
-        log.info("분석 %.1f초 (%d KB), 메모리 %s", time.monotonic() - t, len(image) // 1024, _rss())
+        dt = time.monotonic() - t
+        _avg_sec = 0.7 * _avg_sec + 0.3 * dt            # 대기 안내용 평균 분석 시간
+        log.info("분석 %.1f초 (%d KB), 메모리 %s", dt, len(image) // 1024, _rss())
+
+
+def _recompose(res: Result, icon):
+    """버튼으로 고른 아이콘 기준 다시 계산. DB 연결은 반드시 이 작업 스레드 안에서 연다 (SQLite 규칙)."""
+    try:
+        return compose(res, Store(DB_PATH), icon)
+    finally:
+        gc.collect()
+        _trim()
+
+
+_avg_sec = 5.0   # 처음엔 넉넉히 5초로 가정, 분석할 때마다 실제 시간으로 갱신
+
+
+async def _safe_delete(msg) -> None:
+    if msg is None:
+        return
+    try:
+        await msg.delete()
+    except Exception:   # 이미 지워졌거나 권한 없음
+        pass
+
+
+async def _safe_edit(msg, content: str) -> None:
+    if msg is None:
+        return
+    try:
+        await msg.edit(content=content)
+    except Exception:
+        pass
 
 
 def _trim():
@@ -78,7 +114,7 @@ def _rss() -> str:
 
 
 def _file(res: Result):
-    return [discord.File(io.BytesIO(res.image_png), "zone.png")] if res.image_png else []
+    return [discord.File(io.BytesIO(res.image_png), "zone.jpg")] if res.image_png else []
 
 
 class PickMeView(discord.ui.View):
@@ -103,7 +139,7 @@ class PickMeView(discord.ui.View):
             await inter.response.defer()
             try:
                 new = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
-                    _worker, compose, self.res, Store(DB_PATH), icon), TIMEOUT)
+                    _worker, _recompose, self.res, icon), TIMEOUT)
             except Exception:
                 log.exception("다시 계산 중 오류")
                 await inter.followup.send("⚠️ 다시 계산하지 못했어요. 이미지를 다시 올려 주세요.", ephemeral=True)
@@ -132,17 +168,27 @@ async def _analyze_and_reply(send, image: bytes, map_key: str | None,
     if _pending >= MAX_QUEUE:
         await send(content="⏳ 지금 분석 요청이 많습니다. 잠시 후 다시 올려 주세요.")
         return
+    ahead = _pending                    # 내 앞에 있는 요청 수 (분석 중 + 대기)
     _pending += 1
+    wait_msg = None
+    if ahead > 0:
+        eta = max(1, round(ahead * _avg_sec))
+        wait_msg = await send(content=f"⏳ 다른 분석이 진행 중이라 대기 중이에요 — 앞에 **{ahead}건** "
+                                      f"(약 {eta}초 뒤 시작). 순서가 되면 자동으로 답장할게요.")
     try:
         async with _slot:
+            if wait_msg is not None:
+                await _safe_edit(wait_msg, "🔍 내 차례예요! 분석 중…")
             fut = asyncio.get_running_loop().run_in_executor(_worker, _run, image, map_key,
                                                              my_color, want_spots, want_secret)
             res = await asyncio.wait_for(asyncio.shield(fut), TIMEOUT)
     except asyncio.TimeoutError:
+        await _safe_delete(wait_msg)
         log.error("분석 시간 초과 (%.0f초)", TIMEOUT)
         await send(content=f"⌛ 분석이 {TIMEOUT:.0f}초 안에 끝나지 않았어요. 이미지를 조금 작게(전체 화면 1장) 다시 올려 주세요.")
         return
     except Exception:
+        await _safe_delete(wait_msg)
         log.exception("분석 중 오류")
         await send(content="⚠️ 분석 중 오류가 났어요. 다른 스크린샷으로 다시 시도해 주세요.")
         return
@@ -153,6 +199,7 @@ async def _analyze_and_reply(send, image: bytes, map_key: str | None,
     if view:
         kwargs["view"] = view
     msg = await send(**kwargs)
+    await _safe_delete(wait_msg)          # 결과가 나오면 대기 안내는 지운다
     if view:
         view.message = msg
 

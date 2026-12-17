@@ -77,4 +77,19 @@ def test_team_number_full_map():
     assert r.me is not None and not r.me.pointed and r.me.who == "1번"
     assert mk.dist_m((r.me.x, r.me.y), me) < 60
     assert "1번 핑" in r.text and "1번 플레이어" in r.text
-    assert mk.normalize_color("2번") == "주황" and mk.normalize_color("4") == "초록"
+    assert mk.normalize_color("2번") == "주황" and mk.normalize_color("4") == "청록/초록"
+
+
+def test_hud_icons_ignored():
+    """전체 화면 스크린샷: 왼쪽 아래 팀원 번호, 오른쪽 아래 블루칩 표시는 지도 아이콘이 아님."""
+    me, ping = (380000, 470000), (430000, 420000)
+    shot = make_shot("erangel", None, None, zoom=2, center=(400000, 440000),
+                     icons=[("player", YEL, *me), ("ping", YEL, *ping)])
+    h, w = shot.shape[:2]
+    for (x, y), col in (((int(0.04 * w), int(0.88 * h)), (60, 60, 235)),      # 팀원 목록 번호 (빨강)
+                        ((int(0.92 * w), int(0.82 * h)), (230, 160, 40))):    # 블루칩 (파랑)
+        cv2.circle(shot, (x, y), 13, col, -1, cv2.LINE_AA)
+        cv2.circle(shot, (x, y), 8, (40, 40, 40), -1, cv2.LINE_AA)
+    r = analyze(_png(shot), None, my_color="1", want_spots=False)
+    assert [(i.who, i.kind_ko) for i in r.icons] == [("1번", "핑"), ("1번", "플레이어")], \
+        [(i.who, i.kind_ko, i.px) for i in r.icons]

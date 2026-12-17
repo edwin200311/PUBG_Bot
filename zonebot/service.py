@@ -30,6 +30,7 @@ class Result:
     want_spots: bool = True
     my_color: str | None = None
     want_secret: bool = False
+    bg: tuple | None = None      # (스크린샷 JPEG, 지도px→스크린샷px) — 결과 그림 배경용
 
     @property
     def pings(self):   # 이전 버전 호환: 나를 뺀 아이콘
@@ -164,9 +165,24 @@ def compose(res: Result, store: Store | None, me: mk.Marker | None) -> Result:
     draw = [(i.x, i.y, i.color, mk.dist_m((me.x, me.y), (i.x, i.y)) if me else 0, i.label) for i in others]
     png = render(det.map_key, None if res.want_secret else det.white, None if res.want_secret else det.blue,
                  rec.spots if rec else (), (me.x, me.y) if me else None, draw,
-                 me_label=me.label if me else None, rooms=rooms)
+                 me_label=me.label if me else None, rooms=rooms, bg=res.bg)
     text = format_text(det, rec, me, res.icons, res.my_color, res.want_spots, res.want_secret, near)
-    return Result(det, rec, png, text, res.icons, me, res.want_spots, res.my_color, res.want_secret)
+    return Result(det, rec, png, text, res.icons, me, res.want_spots, res.my_color, res.want_secret, res.bg)
+
+
+BG_MAX = 1600   # 결과 그림 배경으로 보관할 스크린샷 크기 (긴 변)
+
+
+def _background(shot: np.ndarray, M: np.ndarray):
+    """스크린샷을 JPEG 로 작게 보관 (+ 지도 px → 보관 이미지 px 변환). 버튼으로 다시 그릴 때도 씀."""
+    s = min(1.0, BG_MAX / max(shot.shape[:2]))
+    small = cv2.resize(shot, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else shot
+    ok, jpg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        return None
+    A = cv2.invertAffineTransform(np.asarray(M, np.float64)) * s
+    hud = [tuple(int(v * s) for v in r) for r in mk.hud_rects(shot.shape)]   # 결과 그림에선 UI 를 가림
+    return jpg.tobytes(), A, hud
 
 
 def analyze(image_bytes: bytes, store: Store | None, map_hint: str | None = None,
@@ -186,10 +202,11 @@ def analyze(image_bytes: bytes, store: Store | None, map_hint: str | None = None
     rings = [c.px for c in (det.white, det.blue) if c is not None]
     icons = mk.find_markers(shot, rings, det.ref_warp)
     det.ref_warp = None
+    bg = _background(shot, det.transform)
     del shot
     mk.attach_world(icons, det.map_key, det.transform)
     my_color = mk.normalize_color(my_color)
-    base = Result(det, None, None, "", icons, None, want_spots and not want_secret, my_color, want_secret)
+    base = Result(det, None, None, "", icons, None, want_spots and not want_secret, my_color, want_secret, bg)
     return compose(base, store, mk.pick_me(icons, my_color))
 
 

@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS samples (
     alive_teams INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_samples_map_phase ON samples(map_key, phase);
+CREATE INDEX IF NOT EXISTS idx_samples_map_wr ON samples(map_key, wr);
 CREATE TABLE IF NOT EXISTS skipped_matches (   -- 랭크 맵 아님 / 경쟁전 아님 등 → 다시 받지 않음
     id TEXT PRIMARY KEY,
     reason TEXT,
@@ -53,7 +54,8 @@ CREATE TABLE IF NOT EXISTS spot_names (
 class Store:
     def __init__(self, path: str | Path = "data/zonebot.db"):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        # 읽기는 다른 스레드에서 해도 안전하게 (봇은 작업 스레드에서 DB 를 읽음)
+        self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
@@ -93,6 +95,23 @@ class Store:
             q += " AND s.phase BETWEEN ? AND ?"
             args += [phase - 1, phase + 1]
         return self.conn.execute(q, args).fetchall()
+
+    def near_samples(self, map_key: str, wx: float, wy: float, wr: float):
+        """추천에 쓸 만한 표본만 (흰 원 크기·위치가 비슷하고, 자리가 이번 흰 원 안). → numpy 배열 + match_id
+        열: wx, wy, wr, x, y, rank, survived_next, source, spread, match_id"""
+        rows = self.conn.execute(
+            "SELECT s.wx, s.wy, s.wr, s.x, s.y, COALESCE(s.rank, 0), COALESCE(s.survived_next, 0), "
+            "m.source, COALESCE(s.spread, 0), s.match_id "
+            "FROM samples s JOIN matches m ON m.id = s.match_id "
+            "WHERE s.map_key = ? AND s.wr BETWEEN ? AND ? "
+            "AND s.wx BETWEEN ? AND ? AND s.wy BETWEEN ? AND ? "
+            "AND s.x BETWEEN ? AND ? AND s.y BETWEEN ? AND ?",
+            (map_key, wr * 0.6, wr * 1.65, wx - wr * 0.8, wx + wr * 0.8, wy - wr * 0.8, wy + wr * 0.8,
+             wx - wr * 1.03, wx + wr * 1.03, wy - wr * 1.03, wy + wr * 1.03)).fetchall()
+        return rows
+
+    def has_samples(self, map_key: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM samples WHERE map_key=? LIMIT 1", (map_key,)).fetchone() is not None
 
     def phase_radii(self, map_key: str) -> dict[int, float]:
         rows = self.conn.execute(

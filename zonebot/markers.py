@@ -40,7 +40,10 @@ SIZE_MAX = float(os.environ.get("ZB_MK_SIZE_MAX", 80))
 MAX_ICONS = 12
 
 # 팀 번호 → 색 (기본 색 설정: 1 노랑, 2 주황, 3 파랑, 4 초록). 색약 모드를 쓰면 .env 에서 바꾼다
-TEAM_COLORS = [c.strip() for c in os.environ.get("ZB_TEAM_COLORS", "노랑,주황,파랑,초록").split(",") if c.strip()]
+# '청록/초록' 처럼 / 로 여러 색을 같은 번호로 볼 수 있다 (실제 게임 4번은 민트색이라 청록으로 보임)
+TEAM_COLORS = [c.strip() for c in os.environ.get("ZB_TEAM_COLORS", "노랑,주황,파랑,청록/초록").split(",") if c.strip()]
+# 아이콘 색은 진하다(채도 중앙값 170~210). 지도의 노란 건물 지붕(80~110)과 구별하는 기준
+ICON_S_MED = int(os.environ.get("ZB_MK_ICON_S", 125))
 _PAL = dict(PALETTE)
 TEAM_HUE_TOL = 12      # 팀 색과 이만큼(색상값) 이내면 그 번호로 본다
 
@@ -67,11 +70,12 @@ class Marker:
     def team(self) -> int | None:
         """색이 팀 색과 가까우면 그 번호(1~4), 아니면 None."""
         best = None
-        for i, name in enumerate(TEAM_COLORS, 1):
-            if name in _PAL:
-                d = abs(((self.hue - _PAL[name] + 90) % 180) - 90)
-                if d <= TEAM_HUE_TOL and (best is None or d < best[1]):
-                    best = (i, d)
+        for i, names in enumerate(TEAM_COLORS, 1):
+            for name in names.split("/"):
+                if name in _PAL:
+                    d = abs(((self.hue - _PAL[name] + 90) % 180) - 90)
+                    if d <= TEAM_HUE_TOL and (best is None or d < best[1]):
+                        best = (i, d)
         return best[0] if best else None
 
     @property
@@ -164,33 +168,95 @@ def _icon_from(filled: np.ndarray, x0: int, y0: int, head=None):
     return False, (x0 + float(cx), y0 + float(cy))
 
 
+# 전체 화면 스크린샷에서 지도 위에 겹쳐 있는 게임 UI 영역 (화면 비율 기준: x0, y0, x1, y1)
+# 팀원 체력 목록(번호 색), 블루칩·차량 정보, 킬 로그, 지도 버튼 등 — 여기 있는 색 아이콘은 지도 아이콘이 아님
+HUD_ZONES = [
+    (0.00, 0.80, 0.17, 1.00),   # 왼쪽 아래: 팀원 체력·번호
+    (0.82, 0.75, 1.00, 1.00),   # 오른쪽 아래: 블루칩·탈것·남은 시간
+    (0.78, 0.00, 1.00, 0.13),   # 오른쪽 위: 킬·생존 수, 킬 로그
+    (0.00, 0.00, 1.00, 0.035),  # 맨 위: 네트워크 표시
+    (0.30, 0.00, 0.72, 0.075),  # 위 가운데: 맵/매치 로그/미션 탭
+    (0.38, 0.88, 0.82, 1.00),   # 아래 가운데: 지도 버튼·진행 막대
+]
+
+
+def hud_rects(shape) -> list[tuple[int, int, int, int]]:
+    """전체 화면(가로가 긴) 스크린샷일 때만 UI 영역 픽셀 좌표. 잘라 낸 사진이면 위치를 알 수 없어 빈 목록."""
+    h, w = shape[:2]
+    if w / h < 1.55:
+        return []
+    return [(int(a * w), int(b * h), int(c * w), int(d * h)) for a, b, c, d in HUD_ZONES]
+
+
+def _extra_ratio(filled: np.ndarray, heads, pointed) -> float:
+    """머리 원(1.4r)과 핑 꼬리 영역 밖에 있는 픽셀 비율."""
+    ys, xs = np.nonzero(filled)
+    if len(xs) == 0:
+        return 1.0
+    ok = np.zeros(len(xs), bool)
+    for (cx, cy, r), pt in zip(heads, pointed):
+        ok |= np.hypot(xs - cx, ys - cy) <= 1.4 * r + 1.5
+        if pt:
+            ok |= (np.abs(xs - cx) <= 1.0 * r + 1) & (ys > cy) & (ys <= cy + 2.8 * r + 2)
+    return float((~ok).mean())
+
+
 def _text_rows(stats, smin: float) -> list[tuple]:
-    """같은 높이에 비슷한 크기 덩어리가 촘촘히 4개 이상 이어지면 글자 줄로 보고 그 영역을 돌려준다."""
-    comps = [(float(x), float(y), float(w), float(h)) for x, y, w, h, a in stats
-             if max(w, h) >= smin * 0.5 and h <= smin * 6]
-    comps.sort()
-    used, rows = set(), []
-    for i, a in enumerate(comps):
-        if i in used:
+    """같은 높이에 비슷한 크기 덩어리가 촘촘히 4개 이상 이어지면 글자 줄로 보고 그 영역을 돌려준다.
+    (x 순으로 정렬한 뒤 이어지는 덩어리를 numpy 로 한 번에 찾는다 — 예전 이중 반복문과 결과 같음)"""
+    st = np.asarray(stats, float).reshape(-1, 5)
+    st = st[(np.maximum(st[:, 2], st[:, 3]) >= smin * 0.5) & (st[:, 3] <= smin * 6)]
+    if len(st) == 0:
+        return []
+    st = st[np.lexsort((st[:, 3], st[:, 2], st[:, 1], st[:, 0]))]      # 튜플 정렬과 같은 순서
+    X, Y, W, Hh = st[:, 0], st[:, 1], st[:, 2], st[:, 3]
+    CY = Y + Hh / 2
+    n = len(st)
+    used = np.zeros(n, bool)
+    reach = 1.2 * smin * 6
+    rows = []
+    # 이어질 짝이 하나도 없는 덩어리(대부분)는 미리 걸러 반복을 줄인다
+    idx = np.arange(n)
+    end = np.searchsorted(X, X + W + reach, side="right")
+    K = int(max(1, min((end - idx).max(), 400)))
+    has_next = np.zeros(n, bool)
+    for off in range(1, K):
+        j = idx + off
+        v = j < end
+        if not v.any():
+            break
+        i_, j_ = idx[v], j[v]
+        hh = np.maximum(Hh[i_], Hh[j_])
+        r = Hh[j_] / Hh[i_]
+        ok = (np.abs(CY[j_] - CY[i_]) < 0.4 * hh) & (r > 0.5) & (r < 2.0) & (X[j_] - (X[i_] + W[i_]) < 1.2 * hh)
+        has_next[i_[ok]] = True
+    for i in np.flatnonzero(has_next):
+        if used[i]:
             continue
-        chain, last = [i], a
-        for j in range(i + 1, len(comps)):
-            b = comps[j]
-            if b[0] - (last[0] + last[2]) > 1.2 * smin * 6:   # x 순 정렬 → 더 볼 필요 없음
+        chain, last = [i], i
+        p = i + 1
+        while p < n:
+            lx1 = X[last] + W[last]
+            end = int(np.searchsorted(X, lx1 + reach, side="right"))     # 이 뒤는 x 가 너무 멀다
+            if end <= p:
                 break
-            if j in used:
-                continue
-            hh = max(last[3], b[3])
-            if (abs((b[1] + b[3] / 2) - (last[1] + last[3] / 2)) < 0.4 * hh and 0.5 < b[3] / last[3] < 2.0
-                    and b[0] - (last[0] + last[2]) < 1.2 * hh):
-                chain.append(j)
-                last = b
-        xs = [comps[k] for k in chain]
-        x0, x1 = min(c[0] for c in xs), max(c[0] + c[2] for c in xs)
-        hmed = float(np.median([c[3] for c in xs]))
-        if len(chain) >= 4 and x1 - x0 >= 5 * hmed:
-            used |= set(chain)
-            y0 = min(c[1] for c in xs); y1 = max(c[1] + c[3] for c in xs)
+            j = np.arange(p, end)
+            hh = np.maximum(Hh[last], Hh[j])
+            ok = (~used[j]) & (np.abs(CY[j] - CY[last]) < 0.4 * hh) & (Hh[j] / Hh[last] > 0.5) \
+                & (Hh[j] / Hh[last] < 2.0) & (X[j] - lx1 < 1.2 * hh)
+            hit = np.flatnonzero(ok)
+            if len(hit) == 0:
+                break
+            last = int(j[hit[0]])
+            chain.append(last)
+            p = last + 1
+        c = np.array(chain)
+        x0, x1 = X[c].min(), (X[c] + W[c]).max()
+        hmed = float(np.median(Hh[c]))
+        wide = bool((W[c] > 1.8 * Hh[c]).any())     # 여러 글자가 붙은 가로로 긴 덩어리
+        if (len(c) >= 4 and x1 - x0 >= 5 * hmed) or (len(c) >= 2 and wide and x1 - x0 >= 3.5 * hmed):
+            used[c] = True
+            y0, y1 = Y[c].min(), (Y[c] + Hh[c]).max()
             pad = 2.0 * hmed   # 줄 끝의 '!' 처럼 떨어진 글자까지
             rows.append((x0 - pad, y0 - 4, x1 + pad, y1 + 4))
     return rows
@@ -233,18 +299,23 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel)
 
     # 1차: 덩어리 크기만 모아서 화면 안내 글자 줄을 찾는다 (라벨 그림은 버려서 메모리 절약)
-    stats_all = []
+    stats_all, has_cand = [], []
     for ci in range(len(luts)):
         n, _, st, _ = cv2.connectedComponentsWithStats(window(ci), 8)
         st = st[1:]
+        side = np.maximum(st[:, 2], st[:, 3])
+        has_cand.append(bool(((side >= smin) & (st[:, 4] >= 0.25 * smin * smin) & (side <= smax * 2.2)).any()))
         keep = (np.maximum(st[:, 2], st[:, 3]) >= smin * 0.5) & (st[:, 3] <= smin * 6)   # 잡티는 미리 버림
         stats_all.append(st[keep].copy())
         del st
+    hud = hud_rects(shot.shape)
     text_boxes = _text_rows(np.vstack(stats_all) if stats_all else np.zeros((0, 5), int), smin)
     del stats_all
 
     found = []   # (면적, 색상, 뾰족, 위치, 크기, bbox)
     for ci, c in enumerate(range(0, 180, 10)):
+        if not has_cand[ci]:
+            continue                             # 아이콘 크기 덩어리가 없는 색 → 2차 계산 생략 (속도)
         n, lab, st, _ = cv2.connectedComponentsWithStats(window(ci), 8)
         big = np.nonzero((np.maximum(st[:, 2], st[:, 3]) >= smin) & (st[:, 4] >= 0.25 * smin * smin))[0]
         for i in big[big > 0]:
@@ -252,6 +323,8 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
             cx, cy = x + w / 2, y + h / 2
             if any(b[0] <= cx <= b[2] and b[1] <= cy <= b[3] for b in text_boxes):
                 continue                         # 화면 안내 글자 ("주의하세요! 레드존이…")
+            if any(b[0] <= cx <= b[2] and b[1] <= cy <= b[3] for b in hud):
+                continue                         # 게임 UI (팀원 체력 번호, 블루칩 등)
             if max(w, h) < smin or area < 0.25 * smin * smin:
                 continue
             if max(w, h) > smax * 2.2:          # 자기장 색칠·바다 등 큰 영역
@@ -260,6 +333,10 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
             hue = _circ_mean_hue(H[y:y + h, x:x + w][comp > 0].astype(np.int16))
             if _hue_dist(np.array(hue), c) > 7:  # 이 색상 창의 '주인'일 때만 (중복 방지)
                 continue
+            if max(w, h) > 3.0 * max(min(w, h), 1):
+                continue                         # 가로로 긴 덩어리 = 채팅·이름 글자
+            if np.median(S[y:y + h, x:x + w][comp > 0]) < ICON_S_MED:
+                continue                         # 연한 색 = 건물 지붕 등 지도 무늬 (아이콘은 진함)
             filled = _fill_holes(comp)
             # 아이콘다움 ①: 테두리 링 안에 숫자·그림(다른 색)이 있거나, 아래가 뾰족해야 함
             raw = (m8[y:y + h, x:x + w] > 0) & (_hue_dist(H[y:y + h, x:x + w].astype(np.int16), c) <= 12)
@@ -268,6 +345,9 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
             if not heads:
                 continue
             shapes = [_icon_from(filled, x, y, hd) for hd in heads]
+            # 아이콘다움 ③: 동그란 머리(+핑 꼬리) 밖으로 삐져나온 부분이 많으면 아이콘이 아님 (호수, 글자, 건물)
+            if _extra_ratio(filled, heads, [sp[0] for sp in shapes]) > 0.15:
+                continue
             if interior < 0.12 and not any(sp[0] for sp in shapes):
                 # 꽉 찬 덩어리: 동그란 원판(전체 지도에서 보이는 플레이어 점)만 인정.
                 # 자기장 색칠 조각, 마우스 커서(삼각형) 등은 제외

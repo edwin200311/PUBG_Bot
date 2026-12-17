@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import cv2
+import numpy as np
 
 from . import maps
 
@@ -28,10 +29,31 @@ def _label(img, text, p, color=(255, 255, 255), taken: list | None = None) -> bo
 ROOM_BGR = (230, 70, 180)   # 비밀의 방 (보라)
 
 
+def _paste_screenshot(img, bg, x0: int, y0: int, f: float) -> None:
+    """올린 스크린샷을 같은 위치에 겹쳐 그린다 (공식 저해상도 지도보다 훨씬 선명).
+    bg = (JPEG bytes, A) — A: 지도 px → 스크린샷 px (2x3). 스크린샷 밖은 공식 지도로 남는다."""
+    jpg, A = bg[0], bg[1]
+    hud = bg[2] if len(bg) > 2 else []
+    shot = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+    if shot is None:
+        return
+    # 결과 이미지 px (u, v) → 지도 px (x0 + u/f, y0 + v/f) → 스크린샷 px
+    T = np.asarray(A, np.float64) @ np.array([[1 / f, 0, x0], [0, 1 / f, y0], [0, 0, 1]])
+    size = (img.shape[1], img.shape[0])
+    warped = cv2.warpAffine(shot, T, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    src = np.full(shot.shape[:2], 255, np.uint8)
+    for x0_, y0_, x1_, y1_ in hud:            # 게임 UI 부분은 공식 지도로 둔다
+        src[y0_:y1_, x0_:x1_] = 0
+    mask = cv2.warpAffine(src, T, size, flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+    mask = cv2.erode(mask, np.ones((3, 3), np.uint8))
+    img[mask > 0] = warped[mask > 0]
+
+
 def render(map_key: str, white=None, blue=None, spots=(), me=None, pings=(), out_size: int = 900,
-           me_label: str | None = None, rooms=()) -> bytes:
+           me_label: str | None = None, rooms=(), bg=None) -> bytes:
     """me: (x, y) 게임 좌표, pings: [(x, y, 색이름, 거리m[, 라벨])] — 나 외의 아이콘들
-    rooms: [(x, y, 번호, 거리m 또는 None)] — 비밀의 방"""
+    rooms: [(x, y, 번호, 거리m 또는 None)] — 비밀의 방
+    bg: (스크린샷 JPEG, 지도px→스크린샷px 2x3) 가 있으면 배경을 스크린샷으로 (선명)"""
     pings = [tuple(p) + ("",) * (5 - len(p)) for p in pings]
     ref = maps.load_image(map_key)
     S = ref.shape[1]
@@ -55,6 +77,8 @@ def render(map_key: str, white=None, blue=None, spots=(), me=None, pings=(), out
     crop = ref[y0:y1, x0:x1]
     f = out_size / max(crop.shape[:2])
     img = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+    if bg is not None:
+        _paste_screenshot(img, bg, x0, y0, f)
 
     def P(x, y):
         return int((x * k - x0) * f), int((y * k - y0) * f)
@@ -138,5 +162,5 @@ def render(map_key: str, white=None, blue=None, spots=(), me=None, pings=(), out
     cv2.line(img, (22, h - 20), (int(22 + L), h - 20), (255, 255, 255), 3)
     cv2.putText(img, f"{meters}m", (24, h - 25), cv2.FONT_HERSHEY_DUPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
 
-    ok, buf = cv2.imencode(".png", img)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])   # PNG 보다 5배 작아 업로드가 빠름
     return buf.tobytes()

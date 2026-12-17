@@ -76,6 +76,6 @@ def test_analyze_end_to_end(tmp_path):
     shot = make_shot("erangel", (410000, 440000, 90000), (400000, 450000, 200000), zoom=2)
     res = analyze(cv2.imencode(".png", shot)[1].tobytes(), st)
     assert res.rec and len(res.rec.spots) == 3, res.text
-    assert res.image_png[:4] == b"\x89PNG"
+    assert res.image_png[:2] == b"\xff\xd8"   # JPEG
     (tmp_path / "out.png").write_bytes(res.image_png)
     print(res.text)

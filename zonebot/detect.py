@@ -278,6 +278,16 @@ def find_circle(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None = None,
         return None
     if c[2] < min(h, w) * 0.04:      # 다듬은 뒤 너무 작아진 원 = 아이콘 테두리 등
         return None
+    # 화면 안에 보여야 할 둘레 중 실제로 선이 있는 비율이 너무 낮으면 우연히 맞은 원 (길·격자·글자 조각)
+    ang = np.linspace(-np.pi, np.pi, 72, endpoint=False)
+    px, py = c[0] + c[2] * np.cos(ang), c[1] + c[2] * np.sin(ang)
+    inb = (px >= 0) & (px < w) & (py >= 0) & (py < h)
+    if ref_warp is not None and inb.any():     # 지도가 그려진 영역만 (양옆 검은 여백·UI 제외)
+        ix, iy = px[inb].astype(int), py[inb].astype(int)
+        inb[inb] = ref_warp[iy, ix].any(axis=1)
+    visible = float(inb.mean())
+    if visible > 0 and cov / visible < 0.2:
+        return None
     return c, n, cov
 
 
