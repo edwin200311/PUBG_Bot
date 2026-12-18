@@ -147,7 +147,14 @@ def _split_heads(filled: np.ndarray) -> list[tuple[float, float, float]]:
     return peaks
 
 
-def _icon_from(filled: np.ndarray, x0: int, y0: int, head=None):
+# 핑 판정: 꼬리 끝이 머리 중심에서 반지름의 이 배수 이상 아래에 있으면 뾰족(핑).
+# 안에 숫자·그림이 있는 아이콘(링)은 작게 찍힌 대기실 핑도 잡도록 느슨하게,
+# 속이 꽉 찬 덩어리(전체 지도의 플레이어 점 등)는 가장자리 잡티를 꼬리로 착각하지 않게 엄격하게.
+TIP_RATIO = float(os.environ.get("ZB_MK_TIP", 1.25))
+TIP_RATIO_SOLID = float(os.environ.get("ZB_MK_TIP_SOLID", 1.45))
+
+
+def _icon_from(filled: np.ndarray, x0: int, y0: int, head=None, tip: float = TIP_RATIO_SOLID):
     """덩어리의 한 머리(cx, cy, r) → (뾰족한지, 위치px). 뾰족하면 위치 = 꼬리 끝."""
     ys, xs = np.nonzero(filled)
     if head is None:
@@ -164,10 +171,17 @@ def _icon_from(filled: np.ndarray, x0: int, y0: int, head=None):
     if tip_cand.any():
         ty = ys[tip_cand].max()
         bottom = tip_cand & (ys >= ty - max(2, 0.25 * r))
-        width_bottom = xs[bottom].max() - xs[bottom].min() + 1
-        pointed = (ty - cy) >= 1.45 * r and width_bottom <= 0.7 * r
+        # 꼬리 끝 폭 = 끝부분 줄들의 평균 폭 (압축 잡티로 떨어진 점 하나가 폭을 넓히지 않게)
+        rows = ty - ys[bottom].min() + 1
+        width_bottom = bottom.sum() / max(rows, 1)
+        tx = float(xs[bottom].mean())
+        # 핑은 좌우 대칭: 꼬리 끝이 머리 중심 바로 아래 (마우스 커서처럼 비스듬한 화살표는 제외)
+        ratio = (ty - cy) / r
+        # 꼬리가 확실히 길면(1.5배 이상) JPEG 번짐으로 끝이 조금 뭉툭해도 핑으로 인정
+        pointed = (ratio >= tip and (width_bottom <= 0.7 * r or (ratio >= 1.5 and width_bottom <= 0.9 * r))
+                   and abs(tx - cx) <= 0.4 * r)
         if pointed:
-            return True, (x0 + float(xs[bottom].mean()), y0 + float(ty) + 0.5)
+            return True, (x0 + tx, y0 + float(ty) + 0.5)
     return False, (x0 + float(cx), y0 + float(cy))
 
 
@@ -391,7 +405,8 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
             heads = _split_heads(filled)
             if not heads:
                 continue
-            shapes = [_icon_from(filled, x, y, hd) for hd in heads]
+            tip = TIP_RATIO if interior >= 0.12 else TIP_RATIO_SOLID
+            shapes = [_icon_from(filled, x, y, hd, tip) for hd in heads]
             # 아이콘다움 ③: 동그란 머리(+핑 꼬리) 밖으로 삐져나온 부분이 많으면 아이콘이 아님 (호수, 글자, 건물)
             if _extra_ratio(filled, heads, [sp[0] for sp in shapes]) > 0.15:
                 continue

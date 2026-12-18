@@ -93,3 +93,16 @@ def test_vehicle_data_and_commands():
     assert "가까운 고정 차량" in res.text and res.text.count("🏃") == 3
     zone = analyze(data, None, None, "1")
     assert "가장 가까운 고정 차량" in zone.text
+
+
+@pytest.mark.parametrize("size,q", [((1440, 810), 75), ((1280, 720), 85), ((1920, 1080), 70)])
+def test_small_jpeg_ping_is_target(size, q):
+    """대기실 사진처럼 작게 찍히고 JPEG 로 뭉개진 핑 + 꽉 찬 내 아이콘: 핑을 목적지로 골라야 함."""
+    path = ((0, 400000), (816000, 430000))
+    shot = make_shot("miramar", None, None, zoom=1, center=(408000, 408000), size=size, flight=path,
+                     icons=[("ping", Y, 560000, 530000), ("player", Y, 250000, 250000)])
+    data = cv2.imencode(".jpg", shot, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
+    res = analyze(data, None, None, None, mode="flight")
+    assert res.me is not None and res.me.pointed, [(i.label, i.pointed) for i in res.icons]
+    assert mk.dist_m((res.me.x, res.me.y), (560000, 530000)) < 80
+    assert "찾지 못했어요" not in res.text

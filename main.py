@@ -15,6 +15,10 @@ from dotenv import load_dotenv
 load_dotenv()
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# 아이콘 인식 설정을 바꿔 놓았으면 시작할 때 보여 줌 (인식이 안 될 때 확인용)
+_mk = {k: v for k, v in os.environ.items() if k.startswith("ZB_MK_") and v.strip()}
+if _mk:
+    logging.getLogger("zonebot").warning("아이콘 인식 설정이 기본값에서 바뀌어 있음: %s", _mk)
 
 # GitHub 에 올린 최신 코드로 자동 업데이트 (ZB_UPDATE_REPO 를 넣었을 때만). data/ 와 .env 는 안 건드림
 from zonebot.updater import update_and_restart  # noqa: E402
