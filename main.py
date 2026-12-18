@@ -3,8 +3,9 @@ import logging
 import os
 import sys
 
-# 메모리 조각화 줄이기 (256MB 호스팅용): 큰 배열은 쓰고 나면 바로 OS 에 돌려주도록 설정하고 한 번 다시 시작
-_MALLOC = {"MALLOC_ARENA_MAX": "1", "MALLOC_TRIM_THRESHOLD_": "131072", "MALLOC_MMAP_THRESHOLD_": "131072"}
+# 메모리 조각화 줄이기 (256MB 호스팅용): 4MB 넘는 큰 배열은 쓰고 나면 바로 OS 에 돌려주도록 설정하고 한 번 다시 시작
+# (128KB 로 낮추면 메모리는 비슷하지만 배열을 만들 때마다 OS 를 거쳐 분석이 약 0.15초 느려짐)
+_MALLOC = {"MALLOC_ARENA_MAX": "1", "MALLOC_TRIM_THRESHOLD_": "131072", "MALLOC_MMAP_THRESHOLD_": "4194304"}
 if any(os.environ.get(k) != v for k, v in _MALLOC.items()) and sys.platform.startswith("linux"):
     os.environ.update(_MALLOC)
     os.execv(sys.executable, [sys.executable] + sys.argv)

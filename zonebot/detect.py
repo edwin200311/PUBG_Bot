@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import cv2
@@ -60,6 +62,29 @@ FEAT_MAX = int(os.environ.get("ZB_FEAT_MAX", 1000))   # 지도 대조용 특징�
 TILES = int(os.environ.get("ZB_SIFT_TILES", 3))       # 특징점 추출을 TILES x TILES 조각으로 (메모리 절약)
 
 
+def _cores() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+# 특징점 추출·지도 대조를 CPU 코어 여러 개로 나눠서 (결과는 1개로 할 때와 완전히 같음).
+# 코어가 1개뿐인 호스팅이면 자동으로 1 → 예전과 똑같이 순서대로.
+PAR = max(1, min(int(os.environ.get("ZB_CV_THREADS", 2)), _cores()))
+_pool = ThreadPoolExecutor(PAR, thread_name_prefix="cv") if PAR > 1 else None
+_tls = threading.local()
+# SIFT 조각을 동시에 돌리면 조각마다 약 15MB 가 더 든다 → 메모리 여유가 있을 때만 (ZB_PAR_SIFT=1)
+PAR_SIFT = os.environ.get("ZB_PAR_SIFT", "0") == "1"
+PAR_CIRCLE = os.environ.get("ZB_PAR_CIRCLE", "1") == "1"
+PAR_MARK = os.environ.get("ZB_PAR_MARK", "1") == "1"
+PAR_KNN = os.environ.get("ZB_PAR_KNN", "1") == "1"
+
+
+def _pmap(fn, items):
+    return list(_pool.map(fn, items)) if _pool and len(items) > 1 else [fn(x) for x in items]
+
+
 def compute_ref_features(key: str, nfeatures: int = 6000):
     """공식 지도 특징점 계산 (메모리를 많이 씀 → scripts/build_features.py 로 미리 만들어 둠)."""
     img = maps.load_image(key)
@@ -91,24 +116,46 @@ def _prep_shot(img: np.ndarray, max_side: int = FEAT_MAX):
 
 
 def _sift_tiled(g: np.ndarray, grid: int = TILES, overlap: int = 40):
-    """SIFT 를 조각별로 돌려 최대 메모리를 줄인다 (SIFT 는 내부에서 이미지를 2배로 키움)."""
+    """SIFT 를 조각별로 돌려 최대 메모리를 줄인다 (SIFT 는 내부에서 이미지를 2배로 키움).
+    조각들은 코어 여러 개에서 동시에 (조각마다 결과가 정해져 있어 순서대로 할 때와 같음)."""
     h, w = g.shape
-    sift = cv2.SIFT_create(nfeatures=max(500, 4000 // (grid * grid)))
-    pts_list, des_list = [], []
-    for i in range(grid):
-        for j in range(grid):
-            y0, y1 = i * h // grid, (i + 1) * h // grid
-            x0, x1 = j * w // grid, (j + 1) * w // grid
-            ya, xa = max(0, y0 - overlap), max(0, x0 - overlap)
-            tile = np.ascontiguousarray(g[ya:min(h, y1 + overlap), xa:min(w, x1 + overlap)])
-            kp, des = sift.detectAndCompute(tile, None)
-            if des is None:
-                continue
-            p = np.float32([k.pt for k in kp]) + np.float32([xa, ya])
-            # 겹친 부분 중복 제거: 자기 조각 안의 점만 사용
-            m = (p[:, 0] >= x0) & (p[:, 0] < x1) & (p[:, 1] >= y0) & (p[:, 1] < y1)
-            pts_list.append(p[m]); des_list.append(des[m])
-    return pts_list, des_list
+    nfeat = max(500, 4000 // (grid * grid))
+
+    def job(ij):
+        i, j = ij
+        sift = getattr(_tls, "sift", None)
+        if sift is None or getattr(_tls, "nfeat", None) != nfeat:
+            sift = _tls.sift = cv2.SIFT_create(nfeatures=nfeat)
+            _tls.nfeat = nfeat
+        y0, y1 = i * h // grid, (i + 1) * h // grid
+        x0, x1 = j * w // grid, (j + 1) * w // grid
+        ya, xa = max(0, y0 - overlap), max(0, x0 - overlap)
+        tile = np.ascontiguousarray(g[ya:min(h, y1 + overlap), xa:min(w, x1 + overlap)])
+        kp, des = sift.detectAndCompute(tile, None)
+        if des is None or not kp:      # 특징점이 없는 조각 (검은 화면 등)
+            return None
+        p = np.float32([k.pt for k in kp]) + np.float32([xa, ya])
+        # 겹친 부분 중복 제거: 자기 조각 안의 점만 사용
+        m = (p[:, 0] >= x0) & (p[:, 0] < x1) & (p[:, 1] >= y0) & (p[:, 1] < y1)
+        return p[m], des[m]
+
+    tiles = [(i, j) for i in range(grid) for j in range(grid)]
+    res = [r for r in (_pmap(job, tiles) if PAR_SIFT else map(job, tiles)) if r is not None]
+    return [r[0] for r in res], [r[1] for r in res]
+
+
+def _knn_good(matcher, des: np.ndarray, ratio: float = 0.8):
+    """비율 검사를 통과한 (스크린샷 점 번호, 지도 점 번호). 질의를 나눠 코어 여러 개로 (결과 동일)."""
+    parts = np.array_split(np.arange(len(des)), PAR) if (_pool and PAR_KNN) else [np.arange(len(des))]
+    parts = [p for p in parts if len(p)]
+
+    def job(idx):
+        knn = matcher.knnMatch(des[idx[0]:idx[-1] + 1], k=2)
+        off = int(idx[0])
+        return [(m.queryIdx + off, m.trainIdx) for m, n in (q for q in knn if len(q) == 2)
+                if m.distance < ratio * n.distance]
+
+    return [g for part in _pmap(job, parts) for g in part]
 
 
 def _plausible(M: np.ndarray, dst_inliers: np.ndarray) -> bool:
@@ -127,6 +174,8 @@ def locate_map(shot: np.ndarray, candidates: list[str] | None = None):
     # 게임 지도는 화면 가운데 정사각형 영역에 그려짐 → 양옆(범례, HUD)을 잘라
     # 같은 해상도 예산을 지도에 더 쓴다
     h, w = shot.shape[:2]
+    if min(h, w) < 64:                     # 너무 작은 이미지
+        return None, None, 0
     cw = min(w, int(h * 1.3))
     x0 = (w - cw) // 2
     small, s = _prep_shot(shot[:, x0:x0 + cw])
@@ -144,12 +193,11 @@ def locate_map(shot: np.ndarray, candidates: list[str] | None = None):
     order.sort(key=lambda k: 0 if _last_map and k == _last_map[0] else 1)   # 직전에 맞춘 맵부터
     for key in order:
         rpts, _ = _ref_features(key)
-        knn = _matcher(key).knnMatch(des, k=2)
-        good = [m for m, n in (p for p in knn if len(p) == 2) if m.distance < 0.8 * n.distance]
+        good = _knn_good(_matcher(key), des)
         if len(good) < 8:
             continue
-        src = spts[[m.queryIdx for m in good]]
-        dst = rpts[[m.trainIdx for m in good]]
+        src = spts[[q for q, _ in good]]
+        dst = rpts[[t for _, t in good]]
         M, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
                                              ransacReprojThreshold=4.0, maxIters=5000, confidence=0.995)
         n = int(inl.sum()) if inl is not None else 0
@@ -251,18 +299,17 @@ def _overlay_mask(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None) -> n
         m = cv2.bitwise_and(m, cv2.bitwise_not(rm))
     # 작은 덩어리(글자, 아이콘) 제거
     n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
-    keep = np.zeros(n, bool)
-    for i in range(1, n):
-        w, h, area = st[i, 2], st[i, 3], st[i, 4]
-        if max(w, h) >= 25 and area < 0.5 * w * h + 50:   # 길쭉하거나 굽은 선
-            keep[i] = True
+    w, h, area = st[:, 2], st[:, 3], st[:, 4]
+    keep = (np.maximum(w, h) >= 25) & (area < 0.5 * w * h + 50)   # 길쭉하거나 굽은 선
+    keep[0] = False
     return (keep.astype(np.uint8) * 255)[lab]          # uint8 그대로 (int64 임시 배열 방지)
 
 
 def find_circle(shot: np.ndarray, kind: str, ref_warp: np.ndarray | None = None,
-                exclude: tuple | None = None):
+                exclude: tuple | None = None, mask: np.ndarray | None = None):
     h, w = shot.shape[:2]
-    mask = _overlay_mask(shot, kind, ref_warp)
+    if mask is None:
+        mask = _overlay_mask(shot, kind, ref_warp)
     if exclude is not None:  # 흰 원 위에 겹친 픽셀 제외 (파란 원 탐색 시)
         cv2.circle(mask, (int(exclude[0]), int(exclude[1])), int(exclude[2]), 0, 6)
     ys, xs = np.nonzero(mask)
@@ -323,13 +370,19 @@ def detect(shot: np.ndarray, map_key: str | None = None, keep_ref: bool = False)
     ref_warp = cv2.warpAffine(ref, Mi, (shot.shape[1], shot.shape[0]),
                               flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
 
-    wres = find_circle(shot, "white", ref_warp)
+    # 흰 원 마스크를 만든 뒤, 흰 원 RANSAC(메모리 적음)을 하는 동안 파란 원 마스크를 다른 코어에서
+    # (마스크 두 개를 동시에 만들면 메모리가 겹쳐 커지므로 겹치지 않게)
+    wmask = _overlay_mask(shot, "white", ref_warp)
+    bfut = _pool.submit(_overlay_mask, shot, "blue", ref_warp) if (_pool and PAR_CIRCLE) else None
+    wres = find_circle(shot, "white", ref_warp, mask=wmask)
+    del wmask
     if wres:
         det.white = _to_world(key, M, wres[0])
         det.white.inliers, det.white.coverage = wres[1], wres[2]
     else:
         det.notes.append("흰 원(다음 자기장)을 찾지 못했습니다.")
-    bres = find_circle(shot, "blue", ref_warp, exclude=det.white.px if det.white else None)
+    bres = find_circle(shot, "blue", ref_warp, exclude=det.white.px if det.white else None,
+                       mask=bfut.result() if bfut else None)
     if keep_ref:
         det.ref_warp = ref_warp
     del ref_warp

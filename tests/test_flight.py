@@ -1,0 +1,95 @@
+"""비행기 경로 인식 + 낙하 계획 + 고정 차량."""
+import math
+
+import cv2
+import pytest
+
+from tests.synth import make_shot
+from zonebot import flight, vehicles
+from zonebot import markers as mk
+from zonebot.detect import detect
+from zonebot.service import analyze, compose, vehicle_overview
+
+Y = (0, 216, 255)   # 1번(노랑)
+
+
+def _err_m(line, truth):
+    ax, ay, bx, by = line
+    L = math.hypot(bx - ax, by - ay)
+    return max(abs((bx - ax) * (ay - p[1]) - (ax - p[0]) * (by - ay)) / L / 100 for p in truth)
+
+
+@pytest.mark.parametrize("key,path,zoom,center", [
+    ("erangel", ((100000, 200000), (700000, 650000)), 2, (420000, 440000)),
+    ("erangel", ((100000, 600000), (800000, 100000)), 1, (408000, 408000)),
+    ("miramar", ((0, 400000), (816000, 430000)), 1, (408000, 408000)),
+    ("taego", ((300000, 0), (310000, 816000)), 1.5, (350000, 420000)),
+    ("rondo", ((200000, 0), (600000, 816000)), 2, (400000, 400000)),
+])
+@pytest.mark.parametrize("rings", [False, True])
+def test_find_flight_line(key, path, zoom, center, rings):
+    white = (center[0], center[1], 120000) if rings else None
+    blue = (center[0] + 20000, center[1], 300000) if rings else None
+    shot = make_shot(key, white, blue, zoom=zoom, center=center, flight=path)
+    det = detect(shot, None, keep_ref=True)
+    rs = [c.px for c in (det.white, det.blue) if c is not None]
+    line = flight.find_line(shot, det.ref_warp, det.transform, det.map_key, rs, mk.hud_rects(shot.shape))
+    assert line is not None and _err_m(line, path) < 15
+
+
+@pytest.mark.parametrize("key", ["erangel", "miramar", "rondo"])
+def test_no_flight_line(key):
+    shot = make_shot(key, (400000, 420000, 120000), (420000, 420000, 300000), zoom=1, center=(408000, 408000))
+    det = detect(shot, None, keep_ref=True)
+    rs = [c.px for c in (det.white, det.blue) if c is not None]
+    assert flight.find_line(shot, det.ref_warp, det.transform, det.map_key, rs, mk.hud_rects(shot.shape)) is None
+
+
+def test_plan_status_and_cars():
+    line = (0, 816000, 816000, 0)                       # 대각선
+    near = flight.make_plan("erangel", line, (408000 + 20000, 408000 + 20000))     # 약 283m
+    assert near.status == "fast" and len(near.jump) == 2
+    mid = flight.make_plan("erangel", line, (408000 + 70000, 408000 + 70000))      # 약 990m
+    assert mid.status == "glide" and mid.jump == [mid.foot]
+    far = flight.make_plan("erangel", (100000, 600000, 800000, 100000), (150000, 250000))
+    assert far.status == "far" and far.run_m > 0
+    assert far.cars and all(o.glide_m <= far.max_m and o.drive_m < far.d for o in far.cars)
+    assert all(o.total_s < far.run_s for o in far.cars)
+    assert far.cars == sorted(far.cars, key=lambda o: o.total_s)
+
+
+def test_drop_command_flow():
+    """경로 + 1번 핑 → 계획. 번호를 모르면 버튼으로 목적지 고르기."""
+    path = ((100000, 600000), (800000, 100000))
+    shot = make_shot("erangel", None, None, zoom=1, center=(408000, 408000), flight=path,
+                     icons=[("ping", Y, 150000, 250000)])
+    data = cv2.imencode(".png", shot)[1].tobytes()
+    res = analyze(data, None, None, "1", mode="flight")
+    assert res.flight_line is not None and res.me is not None
+    assert "한 번에는 못 가요" in res.text and "고정 차량 타고 가기" in res.text
+    assert res.image_png[:2] == b"\xff\xd8"
+    res2 = analyze(data, None, None, None, mode="flight")
+    assert res2.me is res2.icons[0]          # 핑이 하나뿐이면 번호 없이도 목적지
+    again = compose(res2, None, res2.icons[0])        # 버튼으로 다시 고르기
+    assert "낙하 계획" in again.text and again.me is again.icons[0]
+
+
+def test_drop_without_path():
+    shot = make_shot("erangel", None, None, zoom=1, center=(408000, 408000), icons=[("ping", Y, 400000, 400000)])
+    res = analyze(cv2.imencode(".png", shot)[1].tobytes(), None, None, "1", mode="flight")
+    assert "비행기 경로" in res.text and "찾지 못했어요" in res.text
+
+
+def test_vehicle_data_and_commands():
+    for key in ("erangel", "miramar", "rondo", "taego"):
+        assert len(vehicles.all_(key)) >= 20
+        assert vehicle_overview(key).image_png
+    v, d = vehicles.nearest("erangel", 400000, 400000, 1)[0]
+    assert v.kind == "land" and d < 2000 and v.name in ("다시아", "UAZ")
+    shot = make_shot("erangel", (400000, 450000, 90000), None, zoom=2, center=(400000, 440000),
+                     icons=[("player", Y, 380000, 470000)])
+    data = cv2.imencode(".png", shot)[1].tobytes()
+    res = analyze(data, None, None, "1", mode="vehicle")
+    assert "가까운 고정 차량" in res.text and res.text.count("🏃") == 3
+    zone = analyze(data, None, None, "1")
+    assert "가장 가까운 고정 차량" in zone.text

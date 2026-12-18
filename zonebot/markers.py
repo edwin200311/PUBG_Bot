@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import os
 from dataclasses import dataclass
 
@@ -20,6 +21,8 @@ import cv2
 import numpy as np
 
 from . import maps
+from . import detect as _det
+from .detect import _pmap
 
 # 색 이름표 (OpenCV 색상값 H: 0~180). 색약 모드 색까지 넓게 포함
 PALETTE = [
@@ -250,16 +253,24 @@ def _text_rows(stats, smin: float) -> list[tuple]:
             last = int(j[hit[0]])
             chain.append(last)
             p = last + 1
+        if len(chain) < 2:
+            continue                                  # 혼자인 덩어리는 글자 줄이 될 수 없음
         c = np.array(chain)
+        wide = bool((W[c] > 1.8 * Hh[c]).any())     # 여러 글자가 붙은 가로로 긴 덩어리
+        if len(c) < 4 and not wide:
+            continue                                  # 아래 두 조건 모두 불가능 → 계산 생략 (결과 같음)
         x0, x1 = X[c].min(), (X[c] + W[c]).max()
         hmed = float(np.median(Hh[c]))
-        wide = bool((W[c] > 1.8 * Hh[c]).any())     # 여러 글자가 붙은 가로로 긴 덩어리
         if (len(c) >= 4 and x1 - x0 >= 5 * hmed) or (len(c) >= 2 and wide and x1 - x0 >= 3.5 * hmed):
             used[c] = True
             y0, y1 = Y[c].min(), (Y[c] + Hh[c]).max()
             pad = 2.0 * hmed   # 줄 끝의 '!' 처럼 떨어진 글자까지
             rows.append((x0 - pad, y0 - 4, x1 + pad, y1 + 4))
     return rows
+
+
+# 1차 라벨을 2차에서 다시 쓰려고 보관할 최대 메모리 (MB). 빨라지는 폭에 비해 메모리가 커서 기본은 끔
+LABEL_CACHE_MB = float(os.environ.get("ZB_LABEL_CACHE_MB", 0))
 
 
 def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None = None) -> list[Marker]:
@@ -284,12 +295,26 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
         del inside
     m8[:, :6] = 0
     m8[:, -6:] = 0                            # 화면 가장자리 잡음
+
+    k = shot.shape[0] / 1080.0
+    ksz = max(3, int(round(5 * k)) | 1)
+    # 속도: 후보 픽셀이 있는 네모 영역만 계산 (지도 밖 UI·여백은 이미 0 → 결과는 완전히 같음).
+    # 메울 때(close) 경계 영향이 없도록 커널 크기만큼 여유를 둔다.
+    bx, by, bw, bh = cv2.boundingRect(m8)
+    if bw == 0 or bh == 0:
+        return []
+    pad = ksz + 2
+    ox, oy = max(bx - pad, 0), max(by - pad, 0)
+    ex, ey = min(bx + bw + pad, shot.shape[1]), min(by + bh + pad, shot.shape[0])
+    m8 = np.ascontiguousarray(m8[oy:ey, ox:ex])
+    hsv = hsv[oy:ey, ox:ex]
+    H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    if rh is not None:
+        rh = rh[oy:ey, ox:ex]
     # 자기장 원 선은 지우지 않는다: 아이콘이 선 위에 그려지므로 지우면 아이콘이 잘린다.
     # (흰 선은 채도가 낮아 애초에 안 잡히고, 파란 선 조각은 아래 모양 검사에서 걸러짐)
 
-    k = shot.shape[0] / 1080.0
     smin, smax = SIZE_MIN * k, SIZE_MAX * k
-    ksz = max(3, int(round(5 * k)) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksz, ksz))
     H8 = np.ascontiguousarray(H)
     luts = [((_hue_dist(np.arange(256), c) <= 12) * 255).astype(np.uint8) for c in range(0, 180, 10)]
@@ -298,17 +323,36 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
         m = cv2.bitwise_and(m8, cv2.LUT(H8, luts[ci]))       # 표 찾기로 빠르게
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel)
 
-    # 1차: 덩어리 크기만 모아서 화면 안내 글자 줄을 찾는다 (라벨 그림은 버려서 메모리 절약)
-    stats_all, has_cand = [], []
-    for ci in range(len(luts)):
-        n, _, st, _ = cv2.connectedComponentsWithStats(window(ci), 8)
-        st = st[1:]
-        side = np.maximum(st[:, 2], st[:, 3])
-        has_cand.append(bool(((side >= smin) & (st[:, 4] >= 0.25 * smin * smin) & (side <= smax * 2.2)).any()))
-        keep = (np.maximum(st[:, 2], st[:, 3]) >= smin * 0.5) & (st[:, 3] <= smin * 6)   # 잡티는 미리 버림
-        stats_all.append(st[keep].copy())
-        del st
-    hud = hud_rects(shot.shape)
+    # 1차: 덩어리 크기만 모아서 화면 안내 글자 줄을 찾는다.
+    # 아이콘 후보가 있는 색의 라벨은 2차에서 다시 쓰려고 보관 (메모리 한도 안에서만)
+    lab_budget = [LABEL_CACHE_MB * 1024 * 1024]
+    lock = threading.Lock()
+
+    def pass1(ci):
+        win = window(ci)
+        if not cv2.hasNonZero(win):           # 이 색은 화면에 없음 → 건너뜀
+            return False, None, None
+        n, lab, st, _ = cv2.connectedComponentsWithStats(win, 8)
+        del win
+        sub = st[1:]
+        side = np.maximum(sub[:, 2], sub[:, 3])
+        cand = bool(((side >= smin) & (sub[:, 4] >= 0.25 * smin * smin) & (side <= smax * 2.2)).any())
+        keep = (side >= smin * 0.5) & (sub[:, 3] <= smin * 6)   # 잡티는 미리 버림
+        cache = None
+        if cand:
+            with lock:
+                if lab.nbytes <= lab_budget[0]:
+                    lab_budget[0] -= lab.nbytes
+                    cache = (lab, st)
+        return cand, sub[keep].copy(), cache
+
+    # 색 창 18개는 서로 독립 → 코어 여러 개로 (결과는 순서대로 할 때와 같음)
+    res1 = _pmap(pass1, list(range(len(luts)))) if _det.PAR_MARK else [pass1(i) for i in range(len(luts))]
+    has_cand = [r[0] for r in res1]
+    stats_all = [r[1] for r in res1 if r[1] is not None]
+    cached = {ci: r[2] for ci, r in enumerate(res1) if r[2] is not None}
+    del res1
+    hud = [(a - ox, b - oy, c - ox, d - oy) for a, b, c, d in hud_rects(shot.shape)]
     text_boxes = _text_rows(np.vstack(stats_all) if stats_all else np.zeros((0, 5), int), smin)
     del stats_all
 
@@ -316,7 +360,10 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
     for ci, c in enumerate(range(0, 180, 10)):
         if not has_cand[ci]:
             continue                             # 아이콘 크기 덩어리가 없는 색 → 2차 계산 생략 (속도)
-        n, lab, st, _ = cv2.connectedComponentsWithStats(window(ci), 8)
+        if ci in cached:
+            lab, st = cached.pop(ci)
+        else:
+            n, lab, st, _ = cv2.connectedComponentsWithStats(window(ci), 8)
         big = np.nonzero((np.maximum(st[:, 2], st[:, 3]) >= smin) & (st[:, 4] >= 0.25 * smin * smin))[0]
         for i in big[big > 0]:
             x, y, w, h, area = st[i]
@@ -368,7 +415,8 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
                 # 머리가 너무 작거나 덩어리에 비해 작으면 아이콘이 아님 (자기장 색 경계 조각, 선 등)
                 if hd[2] < smin * 0.4 or hd[2] < 0.15 * max(w, h):
                     continue
-                found.append((int(area) / len(heads), hue, pointed, p, 2.0 * hd[2], (x, y, w, h)))
+                found.append((int(area) / len(heads), hue, pointed, (p[0] + ox, p[1] + oy), 2.0 * hd[2],
+                              (x + ox, y + oy, w, h)))
 
     # 같은 아이콘이 여러 번 잡힌 것 정리 (가까우면 큰 것만)
     found.sort(key=lambda f: -f[0])
@@ -403,6 +451,19 @@ def pick_me(markers: list[Marker], my_color: str | None) -> Marker | None:
         return cand[0]
     round_ = [m for m in cand if not m.pointed]
     return round_[0] if len(round_) == 1 else None
+
+
+def pick_target(markers: list[Marker], my_color: str | None) -> Marker | None:
+    """/낙하 목적지: 내 번호의 핑(뾰족한 아이콘)이 하나면 그것. 번호를 모르면 화면에 핑이 하나뿐일 때만."""
+    if my_color:
+        n = TEAM_COLORS.index(my_color) + 1 if my_color in TEAM_COLORS else None
+        cand = [m for m in markers if (m.team == n if n else m.color == my_color)]
+    else:
+        cand = list(markers)
+    pings = [m for m in cand if m.pointed]
+    if len(pings) == 1:
+        return pings[0]
+    return cand[0] if len(cand) == 1 else None
 
 
 # ------------------------------------------------------------ 계산
