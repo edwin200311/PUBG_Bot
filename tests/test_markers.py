@@ -93,3 +93,42 @@ def test_hud_icons_ignored():
     r = analyze(_png(shot), None, my_color="1", want_spots=False)
     assert [(i.who, i.kind_ko) for i in r.icons] == [("1번", "핑"), ("1번", "플레이어")], \
         [(i.who, i.kind_ko, i.px) for i in r.icons]
+
+
+def test_ping_on_pale_buildings():
+    """미라마 마을처럼 연노랑 건물(지붕)이 줄지어 있고 핑이 그 위에 붙어 있어도 핑을 찾아야 함."""
+    import numpy as np
+    me, ping = (380000, 470000), (430000, 420000)
+    kw = dict(zoom=2, center=(400000, 440000))
+    a = make_shot("miramar", None, None, icons=[("player", ORG, *me), ("ping", YEL, *ping)], **kw)
+    b = make_shot("miramar", None, None, icons=[("player", ORG, *me)], **kw)
+    icon = np.abs(a.astype(int) - b).sum(2) > 30
+    ys, xs = np.nonzero(icon)
+    yb = int(ys.max())                       # 핑 끝 높이에 건물 줄을 깐다
+    pale = a.copy()
+    for k in range(-6, 7):
+        x = int(xs.mean()) + k * 16
+        cv2.rectangle(pale, (x - 6, yb - 14), (x + 6, yb + 2), (190, 245, 255), -1)   # 연노랑 지붕 (채도 ~60)
+    pale[icon] = a[icon]                    # 핑은 지붕 위에 그려짐
+    r = analyze(_png(pale), None, my_color="2", want_spots=False)
+    pings = [i for i in r.icons if i.pointed and i.who == "1번"]
+    assert len(pings) == 1, [(i.who, i.kind_ko, i.px) for i in r.icons]
+    assert mk.dist_m((pings[0].x, pings[0].y), ping) < 40
+    assert "1번 핑" in r.text and "내 위치" in r.text
+
+
+def test_numbered_squares_ignored_and_stacked_icons():
+    """번호 붙은 보라 네모 표시는 아이콘이 아님 + 내 아이콘 위에 같은 번호 핑이 겹치면 내 아이콘을 내 위치로."""
+    me = (420000, 450000)
+    shot = make_shot("rondo", None, None, zoom=1.5, center=(408000, 408000),
+                     icons=[("ping", ORG, me[0] - 2500, me[1] - 1500), ("player", ORG, *me)])
+    h, w = shot.shape[:2]
+    for k, (fx, fy) in enumerate([(0.3, 0.2), (0.6, 0.25), (0.35, 0.7), (0.7, 0.75), (0.45, 0.35)]):
+        x, y = int(fx * w), int(fy * h)
+        cv2.rectangle(shot, (x - 13, y - 13), (x + 13, y + 13), (40, 20, 30), -1)
+        cv2.rectangle(shot, (x - 11, y - 11), (x + 11, y + 11), (220, 70, 170), -1)   # 보라 네모
+        cv2.putText(shot, str(k + 10), (x - 10, y + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+    r = analyze(_png(shot), None, my_color="2", want_spots=False)
+    assert all(i.color != "보라" for i in r.icons), [(i.color, i.px) for i in r.icons]
+    assert r.me is not None and not r.me.pointed and mk.dist_m((r.me.x, r.me.y), me) < 40
+    assert "내 위치" in r.text

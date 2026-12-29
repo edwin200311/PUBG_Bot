@@ -55,6 +55,13 @@ def main(argv=None):
     a.add_argument("image", nargs="?"); a.add_argument("--map"); a.add_argument("--color")
     a.add_argument("--out", default="secret.jpg")
 
+    a = sub.add_parser("terrain", help="이미 수집한 최근 경기(약 14일)에서 지형 높이 채우기 (능선·단차 판별용)")
+    a.add_argument("--days", type=int, default=14); a.add_argument("--workers", type=int)
+
+    a = sub.add_parser("terrain-examples", help="집보다 지형(능선·단차)을 추천하는 흰 원 예시 찾기")
+    a.add_argument("--map"); a.add_argument("--top", type=int, default=3)
+    a.add_argument("--out", default="data/examples"); a.add_argument("--per-phase", type=int, default=40)
+
     sub.add_parser("stats", help="수집 현황")
     sub.add_parser("clean-empty", help="위치 기록 0개인 경기를 지워 다음 수집 때 다시 받기")
     sub.add_parser("bot", help="디스코드 봇 실행")
@@ -80,6 +87,16 @@ def main(argv=None):
         else:
             n = collect_ranked(api, store, args.region, args.platform, args.mode, args.top, args.workers)
         print(f"새 샘플 {n}개 저장")
+
+    elif args.cmd == "terrain":
+        from .collect import backfill_terrain
+        from .pubg_api import PubgApi
+        print(f"높이 채운 경기 {backfill_terrain(PubgApi(), store, args.workers, args.days)}개")
+
+    elif args.cmd == "terrain-examples":
+        from .examples import run as run_examples
+        mm = maps.resolve(args.map) if args.map else None
+        print(run_examples(store, mm.key if mm else None, args.top, args.out, args.per_phase))
 
     elif args.cmd == "import":
         from .collect import import_file
@@ -144,6 +161,11 @@ def main(argv=None):
             name = maps.MAPS[r["map_key"]].ko if r["map_key"] in maps.MAPS else "맵 미상"
             empty = f"  (위치 기록 0개인 경기 {r['empty']})" if r["empty"] else ""
             print(f"{name:6s} {r['source']:10s} {r['matches']:6,d}경기 {r['samples']:8,d}샘플{empty}")
+        from . import terrain
+        hs = terrain.HeightStore()
+        for k, m in maps.MAPS.items():
+            if (terrain.TERRAIN_DIR / f"{k}.npz").exists():
+                print(f"지형 높이 {m.ko}: 지도의 {hs.coverage(k) * 100:.1f}% 칸 채움")
 
 
 if __name__ == "__main__":

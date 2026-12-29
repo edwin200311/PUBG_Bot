@@ -18,6 +18,7 @@ from . import secret
 from . import vehicles as vh
 from .db import Store
 from .detect import WORK_MAX, Detection, detect, shrink
+from . import terrain
 from .recommend import Recommendation, recommend
 from .render import render
 
@@ -142,18 +143,29 @@ def format_text(det: Detection, rec: Recommendation | None, me=None, icons=(),
         elif not rec or not rec.spots:
             lines.append("ℹ️ " + (rec.message if rec else "추천 불가"))
         else:
-            lines.append("**🏆 프로 꿀자리 TOP 3**")
-            medal = {1: "🥇", 2: "🥈", 3: "🥉"}
-            for s in rec.spots:
-                lines.append(f"> {medal.get(s.rank, s.rank)} **{s.name}**")
+            medal = {1: "🥇", 2: "🥈", 3: "🥉", 4: "4️⃣", 5: "5️⃣", 6: "6️⃣"}
+
+            def spot_lines(s):
+                kind = terrain.kind_ko(s.kind)
+                tag = f"　{kind}" + (f" ({s.kind_note})" if s.kind_note else "") if kind else ""
+                out = [f"> {medal.get(s.rank, s.rank)} **{s.name}**{tag}"]
                 if me is not None:
                     d = mk.dist_m((me.x, me.y), (s.x, s.y))
-                    lines.append(f"> 　 나에게서 **{d:,.0f}m**　{mk.travel(d)}")
+                    out.append(f"> 　 나에게서 **{d:,.0f}m**　{mk.travel(d)}")
                 if spot_cars and spot_cars.get(s.rank):
                     v, d = spot_cars[s.rank]
-                    lines.append(f"> 　 🚗 근처 고정 차량 {v.name} {d:,.0f}m")
-                lines.append(f"> 　 선점 {pct(s.usage)} · TOP5 {pct(s.top5_rate)} · "
-                             f"생존 {pct(s.survive_rate)} · {s.n_matches}경기")
+                    out.append(f"> 　 🚗 근처 고정 차량 {v.name} {d:,.0f}m")
+                out.append(f"> 　 선점 {pct(s.usage)} · TOP5 {pct(s.top5_rate)} · "
+                           f"생존 {pct(s.survive_rate)} · {s.n_matches}경기")
+                return out
+
+            lines.append("**🏆 프로 꿀자리 TOP 3**")
+            for s in rec.spots:
+                lines += spot_lines(s)
+            if rec.terrain_spots:
+                lines += ["", "**⛰️ 지형 꿀자리** (건물 밖 · 능선·단차·야지)"]
+                for s in rec.terrain_spots:
+                    lines += spot_lines(s)
             lines.append(f"-# 근거: 비슷한 자기장 {rec.n_similar_matches}경기 · "
                          f"{rec.n_similar_samples}개 팀 위치")
     return "\n".join(lines)
@@ -188,7 +200,7 @@ def compose(res: Result, store: Store | None, me: mk.Marker | None) -> Result:
             if nn:
                 me_car = nn[0]
                 cars[nn[0][0].no] = (nn[0][0].x, nn[0][0].y, nn[0][1])
-        for sp in (rec.spots if rec else ()):
+        for sp in (rec.spots + rec.terrain_spots if rec else ()):
             nn = vh.nearest(det.map_key, sp.x, sp.y, 1)
             if nn and nn[0][1] <= SPOT_CAR_MAX_M:
                 spot_cars[sp.rank] = nn[0]
@@ -196,7 +208,7 @@ def compose(res: Result, store: Store | None, me: mk.Marker | None) -> Result:
     others = [] if res.want_secret else [i for i in res.icons if i is not me]
     draw = [(i.x, i.y, i.color, mk.dist_m((me.x, me.y), (i.x, i.y)) if me else 0, i.label) for i in others]
     png = render(det.map_key, None if res.want_secret else det.white, None if res.want_secret else det.blue,
-                 rec.spots if rec else (), (me.x, me.y) if me else None, draw,
+                 rec.spots + rec.terrain_spots if rec else (), (me.x, me.y) if me else None, draw,
                  me_label=me.label if me else None, rooms=rooms, bg=res.bg, bg_img=res.bg_img, cars=list(cars.values()))
     text = format_text(det, rec, me, res.icons, res.my_color, res.want_spots, res.want_secret, near,
                        me_car, spot_cars)
@@ -250,7 +262,14 @@ def _compose_flight(res: Result, target) -> Result:
         png = render(det.map_key, None, None, (), None, (), bg=res.bg, bg_img=res.bg_img)
         return replace(res, bg_img=None, image_png=png, text="\n".join(lines), me=target)
     if target is None:
-        lines += _ask_icon_lines(res, "목적지")
+        if res.icons and not any(i.pointed for i in res.icons):
+            found = ", ".join(f"{i.label}({i.who} {i.kind_ko})" for i in res.icons[:4])
+            lines += ["", "❔ 지도에서 **목적지 핑(아래가 뾰족한 아이콘)**을 찾지 못했어요.",
+                      f"> 찾은 아이콘: {found} — 동그란 아이콘은 내 위치라 목적지로 쓰지 않아요.",
+                      "> 가고 싶은 곳에 핑을 찍고 다시 찍어 주세요. 핑이 화면 맨 아래·구석 UI 근처면 지도를 옮겨 주세요.",
+                      "**👇 그래도 이 중 하나로 계산하려면 아래 버튼을 눌러 주세요.**"]
+        else:
+            lines += _ask_icon_lines(res, "목적지")
         fl_draw = None
     else:
         plan = fl.make_plan(det.map_key, res.flight_line, (target.x, target.y))

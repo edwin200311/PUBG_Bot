@@ -106,3 +106,18 @@ def test_small_jpeg_ping_is_target(size, q):
     assert res.me is not None and res.me.pointed, [(i.label, i.pointed) for i in res.icons]
     assert mk.dist_m((res.me.x, res.me.y), (560000, 530000)) < 80
     assert "찾지 못했어요" not in res.text
+
+
+def test_player_icon_never_auto_target():
+    """핑을 못 찾고 내 아이콘(동그란 것)만 있으면 그걸 목적지로 쓰지 않고 핑을 찍어 달라고 안내."""
+    path = ((0, 400000), (816000, 430000))
+    shot = make_shot("miramar", None, None, zoom=1, center=(408000, 408000), flight=path,
+                     icons=[("player", Y, 560000, 530000)])
+    data = cv2.imencode(".png", shot)[1].tobytes()
+    for color in (None, "1"):
+        res = analyze(data, None, None, color, mode="flight")
+        assert len(res.icons) == 1 and not res.icons[0].pointed
+        assert res.me is None, res.text
+        assert "목적지 핑" in res.text and "내 위치" in res.text
+        again = compose(res, None, res.icons[0])        # 버튼으로 직접 고르면 계산은 해 줌
+        assert again.me is again.icons[0] and "낙하 계획" in again.text

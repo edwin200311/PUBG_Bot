@@ -38,6 +38,8 @@ COLOR_ALIASES = {"yellow": "노랑", "orange": "주황", "green": "초록", "blu
 
 S_MIN = int(os.environ.get("ZB_MK_S_MIN", 50))
 V_MIN = int(os.environ.get("ZB_MK_V_MIN", 100))
+PALE_S_MAX = int(os.environ.get("ZB_MK_PALE_S", 99))    # 채도 이하 + 밝기 이상이면 지붕으로 보고 제외 (0 = 끔)
+PALE_V_MIN = int(os.environ.get("ZB_MK_PALE_V", 200))
 SIZE_MIN = float(os.environ.get("ZB_MK_SIZE_MIN", 14))   # FHD(1080p) 기준 아이콘 크기 px
 SIZE_MAX = float(os.environ.get("ZB_MK_SIZE_MAX", 80))
 MAX_ICONS = 12
@@ -283,6 +285,14 @@ def _text_rows(stats, smin: float) -> list[tuple]:
     return rows
 
 
+def _is_square(filled: np.ndarray, w: int, h: int) -> bool:
+    """네모 표시인지: 네 모서리 중 3곳 이상이 꽉 차 있으면 네모 (동그라미·핑은 모서리가 비어 있음)."""
+    if not (0.8 <= w / max(h, 1) <= 1.25) or min(w, h) < 6:
+        return False
+    k = max(2, int(round(0.22 * min(w, h))))
+    corners = (filled[:k, :k], filled[:k, -k:], filled[-k:, :k], filled[-k:, -k:])
+    return sum(float(c.mean()) >= 0.7 for c in corners) >= 3
+
 # 1차 라벨을 2차에서 다시 쓰려고 보관할 최대 메모리 (MB). 빨라지는 폭에 비해 메모리가 커서 기본은 끔
 LABEL_CACHE_MB = float(os.environ.get("ZB_LABEL_CACHE_MB", 0))
 
@@ -292,6 +302,10 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
     hsv = cv2.cvtColor(shot, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     m8 = cv2.inRange(hsv, (0, S_MIN, V_MIN), (255, 255, 255))
+    # 연하고 밝은 색 = 건물 지붕(미라마의 연노랑 건물 등). 아이콘은 진해서(채도 150↑) 빠지지 않고,
+    # 지붕에 붙어 있던 핑이 지붕과 한 덩어리로 합쳐지는 것을 막는다.
+    if PALE_S_MAX > 0:
+        m8 = cv2.subtract(m8, cv2.inRange(hsv, (0, 0, PALE_V_MIN), (255, PALE_S_MAX, 255)))
     rh = None
     if ref_warp is not None:
         # 공식 지도에는 없는 것 = 화면에 얹힌 아이콘·표시 (색이 다르거나, 훨씬 진하거나 밝음)
@@ -399,6 +413,8 @@ def find_markers(shot: np.ndarray, exclude_rings=(), ref_warp: np.ndarray | None
             if np.median(S[y:y + h, x:x + w][comp > 0]) < ICON_S_MED:
                 continue                         # 연한 색 = 건물 지붕 등 지도 무늬 (아이콘은 진함)
             filled = _fill_holes(comp)
+            if _is_square(filled, w, h):
+                continue                         # 네모 표시(번호 붙은 보라 네모 등) — 팀 아이콘은 동그라미
             # 아이콘다움 ①: 테두리 링 안에 숫자·그림(다른 색)이 있거나, 아래가 뾰족해야 함
             raw = (m8[y:y + h, x:x + w] > 0) & (_hue_dist(H[y:y + h, x:x + w].astype(np.int16), c) <= 12)
             interior = float((filled.astype(bool) & ~raw).sum()) / max(filled.sum(), 1)
@@ -465,20 +481,30 @@ def pick_me(markers: list[Marker], my_color: str | None) -> Marker | None:
     if len(cand) == 1:
         return cand[0]
     round_ = [m for m in cand if not m.pointed]
-    return round_[0] if len(round_) == 1 else None
+    if len(round_) == 1:
+        return round_[0]
+    # 같은 번호 아이콘들이 서로 겹칠 만큼 붙어 있으면(내 아이콘 위에 핑을 찍은 경우 등) 어느 쪽이든
+    # 위치가 거의 같으므로, 가장 큰 아이콘(플레이어 아이콘이 핑보다 큼)을 내 위치로 쓴다.
+    pool = round_ or cand
+    if len(pool) > 1:
+        reach = 1.6 * max(m.size for m in pool)
+        if all(math.hypot(a.px[0] - b.px[0], a.px[1] - b.px[1]) <= reach for a in pool for b in pool):
+            return max(pool, key=lambda m: m.size)
+    return None
 
 
 def pick_target(markers: list[Marker], my_color: str | None) -> Marker | None:
-    """/낙하 목적지: 내 번호의 핑(뾰족한 아이콘)이 하나면 그것. 번호를 모르면 화면에 핑이 하나뿐일 때만."""
+    """/낙하 목적지: 핑(뾰족한 아이콘)만. 내 번호의 핑이 하나면 그것, 번호를 모르면 화면에 핑이 하나뿐일 때만.
+    플레이어 아이콘(동그란 것)은 내 위치라 목적지로 자동 선택하지 않는다 (필요하면 버튼으로 직접 고름)."""
+    pings = [m for m in markers if m.pointed]
     if my_color:
         n = TEAM_COLORS.index(my_color) + 1 if my_color in TEAM_COLORS else None
-        cand = [m for m in markers if (m.team == n if n else m.color == my_color)]
-    else:
-        cand = list(markers)
-    pings = [m for m in cand if m.pointed]
-    if len(pings) == 1:
-        return pings[0]
-    return cand[0] if len(cand) == 1 else None
+        mine = [m for m in pings if (m.team == n if n else m.color == my_color)]
+        if len(mine) == 1:
+            return mine[0]
+        if mine:
+            return None
+    return pings[0] if len(pings) == 1 else None
 
 
 # ------------------------------------------------------------ 계산

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import terrain
 from .cluster import dbscan
 from .db import Store
 
@@ -32,6 +33,8 @@ class Spot:
     n_matches: int
     dist_from_center_m: float
     detour_m: float | None = None
+    kind: str = ""          # building / ridge / step / open / terrain (terrain.py)
+    kind_note: str = ""     # 예: '주변보다 9m 높음'
 
 
 @dataclass
@@ -39,6 +42,7 @@ class Recommendation:
     map_key: str
     phase_guess: int | None
     spots: list[Spot] = field(default_factory=list)
+    terrain_spots: list[Spot] = field(default_factory=list)   # 건물 밖 자리 (능선·단차·야지)
     n_similar_samples: int = 0
     n_similar_matches: int = 0
     message: str = ""
@@ -106,10 +110,53 @@ def recommend(store: Store, map_key: str, wx: float, wy: float, wr: float,
     q = 0.6 * rank_score + 0.4 * a[:, 6]
 
     eps = float(np.clip(wr * 0.06, 3500, 9000))                    # 35~90m
-    thr = max(w.sum() * 0.02, 1.0)                                 # 핵심점 최소 가중치 합
-    labels = dbscan(a[:, 3:5], eps, thr, w)
-
     total_w = w.sum()
+    nb = terrain.near_building(map_key, a[:, 3], a[:, 4])           # 팀 위치마다 건물 옆인지
+    cands = _clusters(a, w, q, rank, mids, eps, max(total_w * 0.02, 1.0), total_w, wx, wy, wr, me, nb)
+    if not cands:
+        rec.message = "뚜렷하게 몰리는 자리가 없습니다 (데이터 부족 또는 자리가 흩어짐)."
+        return rec
+
+    def make(i, c):
+        # 자리 중심 한 점이 아니라, 이 자리에 있던 팀 위치의 절반 이상이 건물 옆이면 건물 자리
+        # (큰 마을은 중심이 길 한가운데로 잡혀도 건물 자리)
+        kind, note = terrain.classify(map_key, c["x"], c["y"], building=c["bfrac"] >= 0.5)
+        return Spot(i, c["x"], c["y"], _label(store, map_key, c["x"], c["y"], wx, wy),
+                    round(c["score"], 3), round(c["usage"], 3), round(c["top5"], 3), round(c["surv"], 3),
+                    c["n"], c["nm"], round(c["dc"] / 100), round(c["detour"] / 100) if "detour" in c else None,
+                    kind, note)
+
+    for i, c in enumerate(cands[:top], 1):
+        rec.spots.append(make(i, c))
+
+    # 지형 자리: 건물 근처가 아닌 팀 위치만 따로 모아서 (능선·단차는 집보다 넓게 흩어져 있어 반경을 넓힘)
+    if TERRAIN_TOP > 0:
+        out = ~nb
+        if out.sum() >= max(MIN_SAMPLES // 2, 4):
+            tc = _clusters(a[out], w[out], q[out], rank[out], mids[out], eps * 1.6,
+                           max(w[out].sum() * 0.04, 0.6), total_w, wx, wy, wr, me, nb[out])
+            taken = [(sp.x, sp.y) for sp in rec.spots if sp.kind != "building"]
+            k = top
+            for c in tc:
+                if len(rec.terrain_spots) >= TERRAIN_TOP:
+                    break
+                if any(math.hypot(c["x"] - x, c["y"] - y) < eps * 1.6 for x, y in taken):
+                    continue                    # TOP 3 에 이미 나온 지형 자리
+                sp = make(k + 1, c)
+                if sp.kind == "building":       # 덩어리 중심이 건물 옆으로 잡힌 경우
+                    continue
+                k += 1
+                rec.terrain_spots.append(sp)
+                taken.append((sp.x, sp.y))
+    return rec
+
+
+TERRAIN_TOP = int(os.environ.get("ZB_TERRAIN_TOP", 2))   # 지형 꿀자리 몇 곳 더 보여 줄지 (0 = 끔)
+
+
+def _clusters(a, w, q, rank, mids, eps, thr, total_w, wx, wy, wr, me, nb):
+    """팀 위치 → 자리 덩어리 후보 (점수 순)."""
+    labels = dbscan(a[:, 3:5], eps, thr, w)
     cands = []
     for lab in set(labels) - {-1}:
         m = labels == lab
@@ -123,11 +170,10 @@ def recommend(store: Store, map_key: str, wx: float, wy: float, wr: float,
         surv = float(np.sum(ww * a[m, 6]) / ww.sum())
         dc = math.hypot(cx - wx, cy - wy)
         cands.append(dict(x=cx, y=cy, usage=usage, quality=quality, top5=top5, surv=surv,
-                          n=int(m.sum()), nm=len(set(mids[m])), dc=dc))
+                          n=int(m.sum()), nm=len(set(mids[m])), dc=dc,
+                          bfrac=float(np.sum(ww * nb[m]) / ww.sum())))
     if not cands:
-        rec.message = "뚜렷하게 몰리는 자리가 없습니다 (데이터 부족 또는 자리가 흩어짐)."
-        return rec
-
+        return []
     umax = max(c["usage"] for c in cands)
     for c in cands:
         central = 1 - min(c["dc"] / wr, 1)
@@ -136,10 +182,4 @@ def recommend(store: Store, map_key: str, wx: float, wy: float, wr: float,
             c["detour"] = math.hypot(c["x"] - me[0], c["y"] - me[1])
             c["score"] -= 0.15 * min(c["detour"] / (2 * wr), 1)
     cands.sort(key=lambda c: c["score"], reverse=True)
-
-    for i, c in enumerate(cands[:top], 1):
-        rec.spots.append(Spot(
-            i, c["x"], c["y"], _label(store, map_key, c["x"], c["y"], wx, wy),
-            round(c["score"], 3), round(c["usage"], 3), round(c["top5"], 3), round(c["surv"], 3),
-            c["n"], c["nm"], round(c["dc"] / 100), round(c["detour"] / 100) if "detour" in c else None))
-    return rec
+    return cands

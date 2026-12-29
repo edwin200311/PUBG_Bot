@@ -13,6 +13,7 @@ from .db import Store
 from .maps import TELEMETRY_TO_KEY
 from .pubg_api import PubgApi, match_summary
 from .telemetry import extract_samples
+from . import terrain
 
 log = logging.getLogger("zonebot.collect")
 
@@ -47,6 +48,8 @@ def _fetch_one(shard: str, match_id: str, require_competitive: bool):
             return "skip", m, [], "텔레메트리 없음"
         events = api.telemetry(m["telemetry_url"], match_id)
         samples = extract_samples(events, match_id, m["team_rank"], m["map_name"])
+        key = TELEMETRY_TO_KEY[m["map_name"]]
+        m["_heights"] = (key,) + terrain.heights_from_events(events, key)   # 지형 높이 (능선·단차 판별용)
         del events
         return "ok", m, samples, ""
     except Exception as e:  # noqa: BLE001
@@ -78,11 +81,16 @@ def ingest_many(api, store: Store, shard: str, match_ids: list[str], source: str
     stats = {"ok": 0, "skip": 0, "error": 0}
     total = 0
     t0 = time.time()
+    heights = terrain.HeightStore()
 
     def handle(i, res):
         nonlocal total
         status, m, samples, reason = res
         stats[status] += 1
+        h = m.pop("_heights", None)
+        if h is not None:
+            heights.add(*h)
+            heights.mark_done(m["id"])
         if status == "ok":
             store.add_match(m, source, samples, label)
             total += len(samples)
@@ -94,6 +102,7 @@ def ingest_many(api, store: Store, shard: str, match_ids: list[str], source: str
         else:
             log.warning("[%d/%d] 실패 %s: %s", i, len(todo), m["id"], reason)
         if i % 25 == 0 or i == len(todo):
+            heights.save()
             el = time.time() - t0
             log.info("진행 %d/%d · 저장 %d · 건너뜀 %d · 실패 %d · %.0f초 경과, 남은 예상 %.0f분",
                      i, len(todo), stats["ok"], stats["skip"], stats["error"], el,
@@ -114,6 +123,72 @@ def ingest_many(api, store: Store, shard: str, match_ids: list[str], source: str
     log.info("완료: 저장 %d경기(샘플 %d) · 건너뜀 %d · 실패 %d · %.1f분",
              stats["ok"], total, stats["skip"], stats["error"], (time.time() - t0) / 60)
     return total
+
+
+def _fetch_heights(shard: str, match_id: str):
+    """이미 저장된 경기의 텔레메트리를 다시 받아 높이만 뽑는다 (샘플은 그대로)."""
+    api = _worker_api
+    try:
+        m = match_summary(api.match(shard, match_id))
+        key = TELEMETRY_TO_KEY.get(m["map_name"])
+        if key is None or not m["telemetry_url"]:
+            return match_id, None, "랭크 맵 아님 / 텔레메트리 없음"
+        events = api.telemetry(m["telemetry_url"], match_id)
+        return match_id, (key,) + terrain.heights_from_events(events, key), ""
+    except Exception as e:  # noqa: BLE001
+        return match_id, None, f"{type(e).__name__}: {e}"
+
+
+def backfill_terrain(api, store: Store, workers: int | None = None, days: int = 14) -> int:
+    """DB 에 있는 최근 경기(텔레메트리 보관 기간 약 14일)의 높이를 채운다. 반환: 처리한 경기 수."""
+    heights = terrain.HeightStore()
+    since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
+    rows = store.conn.execute("SELECT id, source FROM matches WHERE created_at >= ? ORDER BY created_at DESC",
+                              (since,)).fetchall()
+    todo = [(("tournament" if r["source"] == "tournament" else "steam"), r["id"]) for r in rows
+            if not heights.is_done(r["id"])]
+    log.info("높이 채우기: 최근 %d일 경기 %d개 중 %d개", days, len(rows), len(todo))
+    if not todo:
+        return 0
+    workers = max(1, workers or DEFAULT_WORKERS)
+    ok = 0
+    t0 = time.time()
+
+    def handle(i, res):
+        nonlocal ok
+        mid, h, why = res
+        if h is not None:
+            heights.add(*h)
+            heights.mark_done(mid)
+            ok += 1
+        else:
+            log.debug("높이 건너뜀 %s: %s", mid, why)
+        if i % 25 == 0 or i == len(todo):
+            heights.save()
+            el = time.time() - t0
+            log.info("높이 %d/%d · 성공 %d · %.0f초 경과, 남은 예상 %.0f분", i, len(todo), ok, el,
+                     el / i * (len(todo) - i) / 60)
+
+    if workers == 1:
+        global _worker_api
+        _worker_api = api
+        for i, (sh, mid) in enumerate(todo, 1):
+            handle(i, _fetch_heights(sh, mid))
+    else:
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker,
+                                 initargs=(_ApiFactory(api.key, str(api.cache)), logging.getLogger().level)) as ex:
+            futs = [ex.submit(_fetch_heights, sh, mid) for sh, mid in todo]
+            for i, f in enumerate(as_completed(futs), 1):
+                handle(i, f.result())
+    heights.save()
+    for k in maps_keys():
+        log.info("지형 높이 %s: 지도의 %.1f%% 칸 채움", k, heights.coverage(k) * 100)
+    return ok
+
+
+def maps_keys():
+    from .maps import MAPS
+    return list(MAPS)
 
 
 def ingest_match(api: PubgApi, store: Store, shard: str, match_id: str, source: str,
@@ -163,4 +238,10 @@ def import_file(store: Store, telemetry_path: str, match_json: str | None = None
         summary = {"id": mid, "team_rank": {}}
     samples = extract_samples(events, summary["id"], summary.get("team_rank"), summary.get("map_name"))
     store.add_match(summary, source, samples, label)
+    key = samples[0].map_key if samples else TELEMETRY_TO_KEY.get(summary.get("map_name") or "")
+    if key:
+        hs = terrain.HeightStore()
+        hs.add(key, *terrain.heights_from_events(events, key))
+        hs.mark_done(summary["id"])
+        hs.save()
     return len(samples)

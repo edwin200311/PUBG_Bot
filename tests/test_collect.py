@@ -37,3 +37,16 @@ def test_parallel_is_faster(tmp_path):
     par = time.time() - t
     print(f"순차 {seq:.1f}s / 동시4 {par:.1f}s")
     assert par < seq * 0.6
+
+
+def test_heights_collected_and_backfill(tmp_path):
+    """수집하면 지형 높이도 쌓이고, terrain 명령은 이미 넣은 경기를 다시 받지 않는다."""
+    from zonebot import terrain
+    from zonebot.collect import backfill_terrain
+    st = Store(tmp_path / "h.db")
+    ingest_many(FakeApi(), st, "steam", IDS, "ranked", workers=3, api_factory=FakeFactory())
+    hs = terrain.HeightStore()
+    assert hs.coverage("erangel") > 0 and hs.is_done("m0")
+    assert backfill_terrain(FakeApi(), st, workers=1, days=100000) == 0     # 모두 이미 들어감
+    (terrain.TERRAIN_DIR / "matches.txt").unlink()
+    assert backfill_terrain(FakeApi(), st, workers=1, days=100000) > 0
