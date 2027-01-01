@@ -42,7 +42,6 @@ class Recommendation:
     map_key: str
     phase_guess: int | None
     spots: list[Spot] = field(default_factory=list)
-    terrain_spots: list[Spot] = field(default_factory=list)   # 건물 밖 자리 (능선·단차·야지)
     n_similar_samples: int = 0
     n_similar_matches: int = 0
     message: str = ""
@@ -112,7 +111,17 @@ def recommend(store: Store, map_key: str, wx: float, wy: float, wr: float,
     eps = float(np.clip(wr * 0.06, 3500, 9000))                    # 35~90m
     total_w = w.sum()
     nb = terrain.near_building(map_key, a[:, 3], a[:, 4])           # 팀 위치마다 건물 옆인지
-    cands = _clusters(a, w, q, rank, mids, eps, max(total_w * 0.02, 1.0), total_w, wx, wy, wr, me, nb)
+    thr = max(total_w * 0.02, 1.0)
+    # TOP 3 는 종류(건물·능선·단차) 구분 없이 같은 점수식으로만 뽑는다 — 지형 자리는 실제로 더 많이 쓰이고
+    # 성과가 좋을 때만 위로 올라온다. 종류는 결과에 이름표로만 붙는다.
+    # (TERRAIN_SPLIT=1: 건물·지형을 각자 다른 반경으로 묶는 실험 방식. 이후 경기로 검증해 보니 예측이 나아지지 않아 기본은 끔)
+    if TERRAIN_SPLIT and nb.any() and (~nb).any():
+        cands = []
+        for sel, e in ((nb, eps), (~nb, eps * TERRAIN_EPS)):
+            cands += _clusters(a[sel], w[sel], q[sel], rank[sel], mids[sel], e, thr, total_w, wx, wy, wr, nb[sel])
+    else:
+        cands = _clusters(a, w, q, rank, mids, eps, thr, total_w, wx, wy, wr, nb)
+    _score(cands, wr, me)
     if not cands:
         rec.message = "뚜렷하게 몰리는 자리가 없습니다 (데이터 부족 또는 자리가 흩어짐)."
         return rec
@@ -129,33 +138,15 @@ def recommend(store: Store, map_key: str, wx: float, wy: float, wr: float,
     for i, c in enumerate(cands[:top], 1):
         rec.spots.append(make(i, c))
 
-    # 지형 자리: 건물 근처가 아닌 팀 위치만 따로 모아서 (능선·단차는 집보다 넓게 흩어져 있어 반경을 넓힘)
-    if TERRAIN_TOP > 0:
-        out = ~nb
-        if out.sum() >= max(MIN_SAMPLES // 2, 4):
-            tc = _clusters(a[out], w[out], q[out], rank[out], mids[out], eps * 1.6,
-                           max(w[out].sum() * 0.04, 0.6), total_w, wx, wy, wr, me, nb[out])
-            taken = [(sp.x, sp.y) for sp in rec.spots if sp.kind != "building"]
-            k = top
-            for c in tc:
-                if len(rec.terrain_spots) >= TERRAIN_TOP:
-                    break
-                if any(math.hypot(c["x"] - x, c["y"] - y) < eps * 1.6 for x, y in taken):
-                    continue                    # TOP 3 에 이미 나온 지형 자리
-                sp = make(k + 1, c)
-                if sp.kind == "building":       # 덩어리 중심이 건물 옆으로 잡힌 경우
-                    continue
-                k += 1
-                rec.terrain_spots.append(sp)
-                taken.append((sp.x, sp.y))
     return rec
 
 
-TERRAIN_TOP = int(os.environ.get("ZB_TERRAIN_TOP", 2))   # 지형 꿀자리 몇 곳 더 보여 줄지 (0 = 끔)
+TERRAIN_SPLIT = os.environ.get("ZB_TERRAIN_SPLIT", "0") == "1"   # 건물·지형을 따로 묶기 (실험용, 기본 끔: 지난 경기로 검증했을 때 예측이 나아지지 않음)
+TERRAIN_EPS = float(os.environ.get("ZB_TERRAIN_EPS", 1.6))       # 지형 자리 묶는 반경 = 건물 반경 × 이 값
 
 
-def _clusters(a, w, q, rank, mids, eps, thr, total_w, wx, wy, wr, me, nb):
-    """팀 위치 → 자리 덩어리 후보 (점수 순)."""
+def _clusters(a, w, q, rank, mids, eps, thr, total_w, wx, wy, wr, nb):
+    """팀 위치 → 자리 덩어리 후보 (점수는 _score 에서)."""
     labels = dbscan(a[:, 3:5], eps, thr, w)
     cands = []
     for lab in set(labels) - {-1}:
@@ -172,8 +163,13 @@ def _clusters(a, w, q, rank, mids, eps, thr, total_w, wx, wy, wr, me, nb):
         cands.append(dict(x=cx, y=cy, usage=usage, quality=quality, top5=top5, surv=surv,
                           n=int(m.sum()), nm=len(set(mids[m])), dc=dc,
                           bfrac=float(np.sum(ww * nb[m]) / ww.sum())))
+    return cands
+
+
+def _score(cands, wr, me):
+    """모든 후보를 같은 기준으로 점수 매기고 정렬 (건물·지형 구분 없음)."""
     if not cands:
-        return []
+        return cands
     umax = max(c["usage"] for c in cands)
     for c in cands:
         central = 1 - min(c["dc"] / wr, 1)

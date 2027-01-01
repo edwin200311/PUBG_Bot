@@ -99,11 +99,11 @@ def run(store: Store, map_key: str | None, top: int, out_dir: str, per_phase: in
         rec = f["rec"]
         lines.append(f"### 예시 {i}: {m.ko} {f['phase']}페이즈 · 흰 원 반경 {f['wr'] / 100:,.0f}m "
                      f"(중심 {f['wx'] / 100:,.0f}, {f['wy'] / 100:,.0f} m)")
-        for sp in rec.spots + rec.terrain_spots:
+        for sp in rec.spots:
             note = f" ({sp.kind_note})" if sp.kind_note else ""
             lines.append(f"- {sp.rank}. {sp.name} — {terrain.kind_ko(sp.kind)}{note} · 선점 {sp.usage * 100:.0f}% · "
                          f"TOP5 {sp.top5_rate * 100:.0f}% · {sp.n_matches}경기")
-        png = render(f["key"], Circle(f["wx"], f["wy"], f["wr"]), None, rec.spots + rec.terrain_spots)
+        png = render(f["key"], Circle(f["wx"], f["wy"], f["wr"]), None, rec.spots)
         p = Path(out_dir) / f"example{i}_{f['key']}_p{f['phase']}.jpg"
         p.write_bytes(png)
         lines.append(f"- 그림: {p}")

@@ -49,8 +49,14 @@ def test_plan_status_and_cars():
     line = (0, 816000, 816000, 0)                       # 대각선
     near = flight.make_plan("erangel", line, (408000 + 20000, 408000 + 20000))     # 약 283m
     assert near.status == "fast" and len(near.jump) == 2
-    mid = flight.make_plan("erangel", line, (408000 + 70000, 408000 + 70000))      # 약 990m
-    assert mid.status == "glide" and mid.jump == [mid.foot]
+    assert near.status == "fast" and abs(math.hypot(near.jump[0][0] - near.target[0], near.jump[0][1] - near.target[1]) / 100 - 600) < 1
+    mid = flight.make_plan("erangel", line, (408000 + 50000, 408000 + 50000))      # 약 707m → 900m 에서 점프
+    assert mid.status == "mid" and len(mid.jump) == 2
+    assert abs(math.hypot(mid.jump[1][0] - mid.target[0], mid.jump[1][1] - mid.target[1]) / 100 - 900) < 1
+    txt = "\n".join(flight.plan_lines(mid, "erangel", "1번 핑"))
+    assert "180km/h" in txt and "100m 전" in txt and "900m" in txt and "JUMP 원" in txt
+    gl = flight.make_plan("erangel", line, (408000 + 70000, 408000 + 70000))       # 약 990m
+    assert gl.status == "glide" and gl.jump == [gl.foot]
     far = flight.make_plan("erangel", (100000, 600000, 800000, 100000), (150000, 250000))
     assert far.status == "far" and far.run_m > 0
     assert far.cars and all(o.glide_m <= far.max_m and o.drive_m < far.d for o in far.cars)
@@ -121,3 +127,33 @@ def test_player_icon_never_auto_target():
         assert "목적지 핑" in res.text and "내 위치" in res.text
         again = compose(res, None, res.icons[0])        # 버튼으로 직접 고르면 계산은 해 줌
         assert again.me is again.icons[0] and "낙하 계획" in again.text
+
+
+@pytest.mark.parametrize("rev", [False, True])
+def test_flight_direction_from_lobby_path(rev):
+    """대기실 경로: 출발점 흰 동그라미 → 끝 흰 화살표. 방향을 알면 먼저 지나는 점프 지점 하나만."""
+    a, b = (150000, 650000), (750000, 150000)
+    if rev:
+        a, b = b, a
+    tgt = (430000 + 25000, 400000 + 25000)
+    shot = make_shot("erangel", None, None, zoom=1, center=(408000, 408000), flight=(a, b), flight_ends=True,
+                     icons=[("ping", Y, *tgt)])
+    res = analyze(cv2.imencode(".png", shot)[1].tobytes(), None, None, "1", mode="flight")
+    ln = res.flight_line
+    assert ln is not None and ln.directed
+    u = (ln[2] - ln[0], ln[3] - ln[1])
+    assert u[0] * (b[0] - a[0]) + u[1] * (b[1] - a[1]) > 0          # 비행 방향이 맞음
+    plan = flight.make_plan("erangel", ln, (res.me.x, res.me.y))
+    assert plan.directed and len(plan.jump) == 1
+    j = plan.jump[0]
+    # 먼저 지나는 점 = 출발점 쪽
+    assert math.hypot(j[0] - a[0], j[1] - a[1]) < math.hypot(plan.foot[0] - a[0], plan.foot[1] - a[1])
+    assert "JUMP** 지점" in res.text
+
+
+def test_no_direction_without_ends():
+    shot = make_shot("erangel", None, None, zoom=1, center=(408000, 408000), flight=((150000, 650000), (750000, 150000)),
+                     icons=[("ping", Y, 455000, 425000)])
+    res = analyze(cv2.imencode(".png", shot)[1].tobytes(), None, None, "1", mode="flight")
+    assert res.flight_line is not None and not res.flight_line.directed
+    assert "JUMP 원" in res.text

@@ -107,6 +107,9 @@ def render(map_key: str, white=None, blue=None, spots=(), me=None, pings=(), out
             + ([flight["target"]] + list(flight.get("jump", [])) + [q for seg in flight.get("route", ()) for q in seg]
                if flight else []):
         xs.append(p[0] * k); ys.append(p[1] * k)
+    if flight and flight.get("jump_r"):
+        tx, ty, rr = flight["target"][0], flight["target"][1], flight["jump_r"] * 100
+        xs += [(tx - rr) * k, (tx + rr) * k]; ys += [(ty - rr) * k, (ty + rr) * k]
     if not xs:
         xs, ys = [0, S], [0, S]
     cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
@@ -237,6 +240,14 @@ def _draw_flight(img, fl, P, px_per_cm, taken):
         over = img.copy()
     cv2.line(img, tuple(a.astype(int)), tuple(b.astype(int)), (0, 0, 0), 5, cv2.LINE_AA)
     _dashed(img, a, b, (255, 255, 255), 3, 16, 8)
+    if fl.get("dir"):             # 비행 방향 화살표 (점프 지점 바로 앞)
+        u = (b - a) / max(np.linalg.norm(b - a), 1)
+        for q in fl.get("jump", ())[:1]:
+            j = np.array(P(*q), float)
+            cv2.arrowedLine(img, tuple((j - u * 70).astype(int)), tuple((j - u * 18).astype(int)), (0, 0, 0), 7,
+                            cv2.LINE_AA, tipLength=0.45)
+            cv2.arrowedLine(img, tuple((j - u * 70).astype(int)), tuple((j - u * 18).astype(int)), (255, 255, 255), 3,
+                            cv2.LINE_AA, tipLength=0.45)
     for seg in fl.get("route", ()):
         pts = [P(*q) for q in seg]
         for p0, p1 in zip(pts, pts[1:]):
@@ -248,6 +259,16 @@ def _draw_flight(img, fl, P, px_per_cm, taken):
         cv2.circle(img, p, 9, JUMP_BGR, -1, cv2.LINE_AA)
         _label(img, "JUMP", (p[0], p[1] - 24), JUMP_BGR, taken=taken)
     p = P(*fl["target"])
+    if fl.get("jump_r"):          # 비행기가 이 원에 들어오는 순간 점프
+        r = int(round(abs(P(fl["target"][0] + fl["jump_r"] * 100, fl["target"][1])[0] - p[0])))
+        cv2.circle(img, p, r, (0, 0, 0), 5, cv2.LINE_AA)
+        cv2.circle(img, p, r, JUMP_BGR, 3, cv2.LINE_AA)
+        _label(img, f"JUMP {fl['jump_r']:.0f}m", (p[0], max(p[1] - r - 16, 14)), JUMP_BGR, taken=taken)
+    if fl.get("drop_m"):          # 이 원에 닿으면 수직 낙하 (목적지 100m 전)
+        r = max(int(round(abs(P(fl["target"][0] + fl["drop_m"] * 100, fl["target"][1])[0] - p[0]))), 14)
+        cv2.circle(img, p, r, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.circle(img, p, r, (255, 255, 255), 2, cv2.LINE_AA)
+        _label(img, f"DROP {fl['drop_m']}m", (p[0], p[1] - r - 14), (255, 255, 255), taken=taken)
     cv2.circle(img, p, 13, (0, 0, 0), -1, cv2.LINE_AA)
     cv2.circle(img, p, 11, TARGET_BGR, -1, cv2.LINE_AA)
     cv2.circle(img, p, 4, (255, 255, 255), -1, cv2.LINE_AA)

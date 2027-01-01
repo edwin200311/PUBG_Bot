@@ -6,10 +6,11 @@ from zonebot import maps
 
 def make_shot(key="erangel", white=(400000, 450000, 90000), blue=(380000, 420000, 200000),
               zoom=2.0, center=(420000, 440000), size=(1920, 1080), seed=0, grid=True, icons=(), banner=None,
-              flight=None, dash=(16, 10), flight_color=(245, 245, 245)):
+              flight=None, dash=(16, 10), flight_color=(245, 245, 245), flight_ends=False):
     """icons: [(kind('player'|'ping'|'dot'), BGR색, wx, wy)] — dot = 전체 지도에서 보이는 꽉 찬 원
     banner: 화면 가운데 노란 안내 글자 (예: 'WARNING! RED ZONE ACTIVATED!')
-    flight: ((wx1, wy1), (wx2, wy2)) 비행기 경로 (흰 점선, 화면 끝까지), dash=(선 길이, 빈칸) px"""
+    flight: ((wx1, wy1), (wx2, wy2)) 비행기 경로 (흰 점선, 화면 끝까지), dash=(선 길이, 빈칸) px
+    flight_ends: 대기실처럼 1 → 2 구간만 그리고 출발점에 흰 동그라미, 끝에 흰 화살표"""
     ref = maps.load_image(key)
     S = ref.shape[1]
     k = S / maps.MAPS[key].size_cm
@@ -43,11 +44,20 @@ def make_shot(key="erangel", white=(400000, 450000, 90000), blue=(380000, 420000
         d = (b - a) / np.linalg.norm(b - a)
         L = 3 * (mw + mh)
         t = -L
+        if flight_ends:
+            t, L = 0.0, float(np.linalg.norm(b - a))
         while t < L:
             p0, p1 = a + d * t, a + d * min(t + dash[0], L)
             cv2.line(pad, tuple(int(v) for v in p0), tuple(int(v) for v in p1), flight_color,
                      max(2, int(3 * u)), cv2.LINE_AA)
             t += dash[0] + dash[1]
+        if flight_ends:
+            r = int(7 * u)
+            cv2.circle(pad, tuple(int(v) for v in a), r, (250, 250, 250), -1, cv2.LINE_AA)
+            nrm = np.array([-d[1], d[0]])
+            tip, back = b + d * 2 * r, b - d * r
+            tri = np.array([tip, back + nrm * 1.6 * r, back - nrm * 1.6 * r]).astype(np.int32)
+            cv2.fillPoly(pad, [tri], (250, 250, 250), cv2.LINE_AA)
     for kind, col, wx, wy in icons:
         x, y = to_scr(wx, wy)
         x, y = int(x), int(y)

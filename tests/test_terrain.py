@@ -64,26 +64,29 @@ def test_classify_without_heights(tmp_path, monkeypatch):
     assert terrain.classify("erangel", *BLD)[0] == "building"
 
 
-def test_terrain_spots_listed(tmp_path, hills):
-    """프로 팀이 대부분 건물에 있어도, 능선(건물 밖)에 자주 가는 자리를 따로 보여 준다."""
-    st = Store(tmp_path / "t.db")
+def _seed_ridge(st, ridge_every, ridge_rank):
     rnd = random.Random(2)
     for i in range(40):
         j = lambda s: rnd.uniform(-s, s)
         teams = {1: (BLD[0] + j(500) - 450, BLD[1] + j(500)),
                  2: (BLD2[0] + j(500) - 450, BLD2[1] + j(500)),
                  3: (BLD3[0] + j(500) - 450, BLD3[1] + j(500))}
-        if i % 3 == 0:
-            teams[4] = (OPEN[0] + j(3000) - 450, OPEN[1] + j(3000))       # 능선: 덜 가고, 더 넓게 흩어짐
-        ev = make(ZONES, teams)
+        if i % ridge_every == 0:
+            teams[4] = (OPEN[0] + j(1500) - 450, OPEN[1] + j(1500))
         st.add_match({"id": f"m{i}", "game_mode": "squad-fpp"}, "tournament",
-                     extract_samples(ev, f"m{i}", {1: 2, 2: 3, 3: 5, 4: 4}), "test")
-    rec = recommend(st, "erangel", 405000, 445000, 92000)
-    assert len(rec.spots) == 3 and all(sp.kind == "building" for sp in rec.spots), rec.spots
-    assert rec.terrain_spots, rec
-    sp = rec.terrain_spots[0]
-    assert sp.kind == "ridge" and sp.rank == len(rec.spots) + 1
-    assert np.hypot(sp.x - OPEN[0], sp.y - OPEN[1]) < 3000
+                     extract_samples(make(ZONES, teams), f"m{i}", {1: 6, 2: 7, 3: 8, 4: ridge_rank}), "test")
+
+
+def test_ridge_only_when_better(tmp_path, hills):
+    """지형 자리는 억지로 넣지 않는다: 덜 쓰이고 성과도 낮으면 TOP 3 밖, 더 많이 쓰이고 성과가 좋으면 1순위."""
+    a = Store(tmp_path / "a.db")
+    _seed_ridge(a, ridge_every=4, ridge_rank=12)
+    rec = recommend(a, "erangel", 405000, 445000, 92000)
+    assert all(sp.kind == "building" for sp in rec.spots), rec.spots
+    b = Store(tmp_path / "b.db")
+    _seed_ridge(b, ridge_every=1, ridge_rank=1)
+    rec = recommend(b, "erangel", 405000, 445000, 92000)
+    assert rec.spots[0].kind == "ridge" and np.hypot(rec.spots[0].x - OPEN[0], rec.spots[0].y - OPEN[1]) < 3000
 
 
 def test_parachute_heights_ignored():

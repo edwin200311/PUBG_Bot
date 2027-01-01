@@ -162,10 +162,6 @@ def format_text(det: Detection, rec: Recommendation | None, me=None, icons=(),
             lines.append("**🏆 프로 꿀자리 TOP 3**")
             for s in rec.spots:
                 lines += spot_lines(s)
-            if rec.terrain_spots:
-                lines += ["", "**⛰️ 지형 꿀자리** (건물 밖 · 능선·단차·야지)"]
-                for s in rec.terrain_spots:
-                    lines += spot_lines(s)
             lines.append(f"-# 근거: 비슷한 자기장 {rec.n_similar_matches}경기 · "
                          f"{rec.n_similar_samples}개 팀 위치")
     return "\n".join(lines)
@@ -200,7 +196,7 @@ def compose(res: Result, store: Store | None, me: mk.Marker | None) -> Result:
             if nn:
                 me_car = nn[0]
                 cars[nn[0][0].no] = (nn[0][0].x, nn[0][0].y, nn[0][1])
-        for sp in (rec.spots + rec.terrain_spots if rec else ()):
+        for sp in (rec.spots if rec else ()):
             nn = vh.nearest(det.map_key, sp.x, sp.y, 1)
             if nn and nn[0][1] <= SPOT_CAR_MAX_M:
                 spot_cars[sp.rank] = nn[0]
@@ -208,7 +204,7 @@ def compose(res: Result, store: Store | None, me: mk.Marker | None) -> Result:
     others = [] if res.want_secret else [i for i in res.icons if i is not me]
     draw = [(i.x, i.y, i.color, mk.dist_m((me.x, me.y), (i.x, i.y)) if me else 0, i.label) for i in others]
     png = render(det.map_key, None if res.want_secret else det.white, None if res.want_secret else det.blue,
-                 rec.spots + rec.terrain_spots if rec else (), (me.x, me.y) if me else None, draw,
+                 rec.spots if rec else (), (me.x, me.y) if me else None, draw,
                  me_label=me.label if me else None, rooms=rooms, bg=res.bg, bg_img=res.bg_img, cars=list(cars.values()))
     text = format_text(det, rec, me, res.icons, res.my_color, res.want_spots, res.want_secret, near,
                        me_car, spot_cars)
@@ -274,15 +270,20 @@ def _compose_flight(res: Result, target) -> Result:
     else:
         plan = fl.make_plan(det.map_key, res.flight_line, (target.x, target.y))
         lines += [""] + fl.plan_lines(plan, det.map_key, f"{target.label} ({target.who} {target.kind_ko})")
+        early = plan.status in ("fast", "mid")
         if plan.status != "far":
-            route = [[plan.jump[0], plan.target]] if plan.status == "glide" else []
+            route = [[plan.jump[0], plan.target]] if plan.status == "glide" or plan.directed else []
         elif plan.cars:
             o = plan.cars[0]
             route = [[o.jump, (o.vehicle.x, o.vehicle.y), plan.target]]
         else:
             route = [[plan.foot, plan.land, plan.target]]
         fl_draw = {"line": plan.line, "fast_m": plan.fast_m, "max_m": plan.max_m, "target": plan.target,
-                   "jump": [plan.cars[0].jump] if plan.status == "far" and plan.cars else (plan.jump or [plan.foot]),
+                   "drop_m": fl.DROP_M if early else 0,
+                   # 600m/900m 점프: 비행 방향을 몰라도 '이 원에 비행기가 들어오는 순간'이 가장 먼저 내릴 수 있는 때
+                   "jump_r": (plan.fast_m if plan.status == "fast" else plan.mid_m) if early and not plan.directed else 0,
+                   "dir": plan.directed,
+                   "jump": plan.jump if early and plan.directed else [] if early else [plan.cars[0].jump] if plan.status == "far" and plan.cars else [plan.foot],
                    "route": route}
         cars_draw = [(o.vehicle.x, o.vehicle.y, None, str(i + 1)) for i, o in enumerate(plan.cars)]
     if fl_draw is None:     # 목적지 미정: 경로와 아이콘만
