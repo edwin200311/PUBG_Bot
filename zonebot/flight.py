@@ -265,6 +265,8 @@ class CarOption:
     glide_m: float       # 경로 → 차량
     drive_m: float       # 차량 → 목적지 (직선)
     total_s: float
+    jump_r: float = 0.0  # 차량까지 마커 거리가 이 값이 되는 순간 점프 (600/900m, 0 = 차량이 비행기 옆일 때)
+    speed: int = 0
 
 
 @dataclass
@@ -340,6 +342,13 @@ def make_plan(map_key: str, line, target) -> Plan:
         if t < plan.run_s:
             opts.append(CarOption(v, jf, g, drive, t))
     plan.cars = sorted(opts, key=lambda o: o.total_s)[:1]   # 가장 빠른 차 하나만
+    for o in plan.cars:   # 차량도 목적지처럼: 600m/900m 안이면 그 거리에서 일찍 점프
+        for r, v in ((fast, SPEED_FAST), (mid, SPEED_MID)):
+            if o.glide_m <= r:
+                o.jump_r, o.speed = r, v
+                cf, _ = _foot(line, (o.vehicle.x, o.vehicle.y))
+                o.jump = _jumps(cf, u, o.glide_m, r, True)[0] if plan.directed else cf
+                break
     return plan
 
 
@@ -367,7 +376,10 @@ def plan_lines(plan: Plan, map_key: str, target_label: str) -> list[str]:
             w = vh.where(map_key, o.vehicle)
             out += ["", "**🚗 고정 차량 타고 가기 (가장 빠른 길)**",
                     f"> **{o.vehicle.name}**" + (f" ({w})" if w else ""),
-                    f"> 　 차량이 비행기 옆에 올 때 점프 → 경로에서 **{o.glide_m:,.0f}m** 활공",
+                    (f"> 　 차량까지 마커 거리가 **{o.jump_r:,.0f}m**가 되는 순간 점프"
+                     + (" (지도의 **JUMP** 지점)" if plan.directed else " (지도의 **JUMP 원**에 비행기가 들어올 때)")
+                     + f" → **{o.speed}km/h** 로 비행 → 차량 약 {DROP_M}m 전 수직 낙하"
+                     if o.jump_r else f"> 　 차량이 비행기 옆에 올 때 점프 → 경로에서 **{o.glide_m:,.0f}m** 활공"),
                     f"> 　 차량 → 목적지 **{o.drive_m:,.0f}m**　🚗 약 {o.drive_m * ROAD / mk.CAR_MPS:,.0f}초 "
                     f"· 착지까지 합쳐 약 {o.total_s:,.0f}초"]
         else:

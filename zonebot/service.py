@@ -275,15 +275,20 @@ def _compose_flight(res: Result, target) -> Result:
             route = [[plan.jump[0], plan.target]] if plan.status == "glide" or plan.directed else []
         elif plan.cars:
             o = plan.cars[0]
-            route = [[o.jump, (o.vehicle.x, o.vehicle.y), plan.target]]
+            route = [[(o.vehicle.x, o.vehicle.y), plan.target]] if o.jump_r and not plan.directed \
+                else [[o.jump, (o.vehicle.x, o.vehicle.y), plan.target]]
         else:
             route = [[plan.foot, plan.land, plan.target]]
         fl_draw = {"line": plan.line, "fast_m": plan.fast_m, "max_m": plan.max_m, "target": plan.target,
                    "drop_m": fl.DROP_M if early else 0,
                    # 600m/900m 점프: 비행 방향을 몰라도 '이 원에 비행기가 들어오는 순간'이 가장 먼저 내릴 수 있는 때
-                   "jump_r": (plan.fast_m if plan.status == "fast" else plan.mid_m) if early and not plan.directed else 0,
+                   "jump_r": (plan.fast_m if plan.status == "fast" else plan.mid_m) if early and not plan.directed
+                   else plan.cars[0].jump_r if plan.status == "far" and plan.cars and not plan.directed else 0,
+                   "jump_c": (plan.cars[0].vehicle.x, plan.cars[0].vehicle.y) if plan.status == "far" and plan.cars
+                   else plan.target,
                    "dir": plan.directed,
-                   "jump": plan.jump if early and plan.directed else [] if early else [plan.cars[0].jump] if plan.status == "far" and plan.cars else [plan.foot],
+                   "jump": plan.jump if early and plan.directed else [] if early else ([] if plan.cars[0].jump_r and not plan.directed else [plan.cars[0].jump])
+                   if plan.status == "far" and plan.cars else [plan.foot],
                    "route": route}
         cars_draw = [(o.vehicle.x, o.vehicle.y, None, str(i + 1)) for i, o in enumerate(plan.cars)]
     if fl_draw is None:     # 목적지 미정: 경로와 아이콘만

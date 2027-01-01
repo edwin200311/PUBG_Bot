@@ -157,3 +157,17 @@ def test_no_direction_without_ends():
     res = analyze(cv2.imencode(".png", shot)[1].tobytes(), None, None, "1", mode="flight")
     assert res.flight_line is not None and not res.flight_line.directed
     assert "JUMP 원" in res.text
+
+
+def test_far_car_uses_early_jump():
+    """차량까지 가는 경우도 차량이 600m 안이면 '마커 거리 600m' 점프, 방향을 알면 먼저 지나는 점."""
+    a, b = (100000, 600000), (800000, 100000)
+    far = flight.make_plan("erangel", flight.FlightLine((*a, *b), True), (150000, 250000))
+    assert far.status == "far" and far.cars
+    o = far.cars[0]
+    if o.glide_m <= far.mid_m:
+        assert o.jump_r in (far.fast_m, far.mid_m)
+        dist = math.hypot(o.jump[0] - o.vehicle.x, o.jump[1] - o.vehicle.y) / 100
+        assert abs(dist - max(o.jump_r, o.glide_m)) < 2
+        assert math.hypot(o.jump[0] - a[0], o.jump[1] - a[1]) <= math.hypot(far.foot[0] - a[0], far.foot[1] - a[1]) + 1e5
+        assert "km/h" in "\n".join(flight.plan_lines(far, "erangel", "1번 핑"))

@@ -108,7 +108,8 @@ def render(map_key: str, white=None, blue=None, spots=(), me=None, pings=(), out
                if flight else []):
         xs.append(p[0] * k); ys.append(p[1] * k)
     if flight and flight.get("jump_r"):
-        tx, ty, rr = flight["target"][0], flight["target"][1], flight["jump_r"] * 100
+        tx, ty = flight.get("jump_c") or flight["target"]
+        rr = flight["jump_r"] * 100
         xs += [(tx - rr) * k, (tx + rr) * k]; ys += [(ty - rr) * k, (ty + rr) * k]
     if not xs:
         xs, ys = [0, S], [0, S]
@@ -259,11 +260,13 @@ def _draw_flight(img, fl, P, px_per_cm, taken):
         cv2.circle(img, p, 9, JUMP_BGR, -1, cv2.LINE_AA)
         _label(img, "JUMP", (p[0], p[1] - 24), JUMP_BGR, taken=taken)
     p = P(*fl["target"])
-    if fl.get("jump_r"):          # 비행기가 이 원에 들어오는 순간 점프
-        r = int(round(abs(P(fl["target"][0] + fl["jump_r"] * 100, fl["target"][1])[0] - p[0])))
-        cv2.circle(img, p, r, (0, 0, 0), 5, cv2.LINE_AA)
-        cv2.circle(img, p, r, JUMP_BGR, 3, cv2.LINE_AA)
-        _label(img, f"JUMP {fl['jump_r']:.0f}m", (p[0], max(p[1] - r - 16, 14)), JUMP_BGR, taken=taken)
+    if fl.get("jump_r"):          # 비행기가 이 원에 들어오는 순간 점프 (목적지 또는 차량 둘레)
+        jc = fl.get("jump_c") or fl["target"]
+        pc = P(*jc)
+        r = int(round(abs(P(jc[0] + fl["jump_r"] * 100, jc[1])[0] - pc[0])))
+        cv2.circle(img, pc, r, (0, 0, 0), 5, cv2.LINE_AA)
+        cv2.circle(img, pc, r, JUMP_BGR, 3, cv2.LINE_AA)
+        _label(img, f"JUMP {fl['jump_r']:.0f}m", (pc[0], max(pc[1] - r - 16, 14)), JUMP_BGR, taken=taken)
     if fl.get("drop_m"):          # 이 원에 닿으면 수직 낙하 (목적지 100m 전)
         r = max(int(round(abs(P(fl["target"][0] + fl["drop_m"] * 100, fl["target"][1])[0] - p[0]))), 14)
         cv2.circle(img, p, r, (0, 0, 0), 4, cv2.LINE_AA)
